@@ -7,6 +7,8 @@
 // (independent registers). Removal is an LWW tombstone. Order is the
 // lexicographic total order on (frac, peer).
 
+import { structuralWalk } from "./structural-walk.js";
+
 // Hybrid logical clock stamp: total order is (wall_time, logical, peer).
 export class HlcStamp {
   constructor(wallTime, logical, peer) {
@@ -101,6 +103,10 @@ export class LwwRegister {
 // JSON's NaN/Infinity/null coercion and toJSON dispatch (neither is exercised
 // by the values stored in SeqCrdt registers today).
 function valuesEqual(a, b) {
+  return structuralWalk(a, b, sameValueLevel);
+}
+
+function sameValueLevel(a, b, pending) {
   if (a === b) {
     return true;
   }
@@ -108,32 +114,26 @@ function valuesEqual(a, b) {
     return a.compareTo(b) === 0;
   }
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") {
-    return a === b;
+    return false;
   }
   if (Array.isArray(a) || Array.isArray(b)) {
     if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) {
       return false;
     }
     for (let i = 0; i < a.length; i++) {
-      if (!valuesEqual(a[i], b[i])) {
-        return false;
-      }
+      pending.push(a[i], b[i]);
     }
     return true;
   }
   const ka = Object.keys(a);
-  const kb = Object.keys(b);
-  if (ka.length !== kb.length) {
+  if (ka.length !== Object.keys(b).length) {
     return false;
   }
-  for (let i = 0; i < ka.length; i++) {
-    const k = ka[i];
+  for (const k of ka) {
     if (!Object.prototype.hasOwnProperty.call(b, k)) {
       return false;
     }
-    if (!valuesEqual(a[k], b[k])) {
-      return false;
-    }
+    pending.push(a[k], b[k]);
   }
   return true;
 }
@@ -178,9 +178,11 @@ function keyBetween(lo, hi) {
     result.push(a);
     i++;
     if (a < b) {
-      // Dropped strictly below hi: descend with open top.
-      const loTail = lo ? lo.slice(i) : [];
-      result.push(...keyBetween(loTail.length > 0 ? loTail : null, null));
+      // Dropped strictly below hi: only lo bounds the rest. Keep its 255s and end
+      // with the midpoint to the open top. A loop, because a peer's key can be
+      // 255s all the way.
+      while (lo && i < lo.length && !(lo[i] < 255)) result.push(lo[i++]);
+      result.push(Math.floor(((lo && i < lo.length ? lo[i] : 0) + 256) / 2));
       return result;
     }
     // a === b: shared prefix, continue.

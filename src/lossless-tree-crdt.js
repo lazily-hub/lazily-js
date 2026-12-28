@@ -65,13 +65,47 @@ export function keyBetween(lo, hi) {
     result.push(a);
     i += 1;
     if (a < b) {
-      const loTail = lo && i <= lo.length ? lo.slice(i) : [];
-      result.push(...keyBetween(loTail, null));
+      // Dropped below `hi`: only `lo` bounds the rest. Keep its 255s and end with
+      // the midpoint to the open end. A loop, because a peer's key can be 255s all
+      // the way.
+      while (lo && i < lo.length && !(lo[i] < 255)) result.push(lo[i++]);
+      result.push(Math.floor(((lo && i < lo.length ? lo[i] : 0) + 256) / 2));
       return result;
     }
   }
   result.push(128);
   return result;
+}
+
+/** Add `value` to a binary min-heap of numbers. */
+function heapPush(heap, value) {
+  let i = heap.length;
+  while (i > 0) {
+    const up = (i - 1) >> 1;
+    if (heap[up] <= value) break;
+    heap[i] = heap[up];
+    i = up;
+  }
+  heap[i] = value;
+}
+
+/** Remove the least number from a non-empty binary min-heap. */
+function heapPop(heap) {
+  const least = heap[0];
+  const value = heap.pop();
+  const n = heap.length;
+  if (n === 0) return least;
+  let i = 0;
+  for (;;) {
+    let down = 2 * i + 1;
+    if (down >= n) break;
+    if (down + 1 < n && heap[down + 1] < heap[down]) down += 1;
+    if (value <= heap[down]) break;
+    heap[i] = heap[down];
+    i = down;
+  }
+  heap[i] = value;
+  return least;
 }
 
 /** The observed dots for one peer: a contiguous prefix plus out-of-order holes. */
@@ -129,6 +163,7 @@ export class LosslessTreeCrdt {
   #peer;
   #counter;
   #nodes; // Map<idKey, NodeRecord>
+  #childRecords = new Map(); // Map<idKey(parent), NodeRecord[]>, tombstoned ones too
   #frontier;
   #log;
   #buffered;
@@ -160,7 +195,7 @@ export class LosslessTreeCrdt {
         r.body.kind === "leaf"
           ? { kind: "leaf", leafKind: r.body.leafKind, text: r.body.text.clone() }
           : { kind: "element", elementKind: r.body.elementKind };
-      out.#nodes.set(k, {
+      out.#addNode(k, {
         id: r.id,
         parent: r.parent,
         sort: r.sort,
@@ -185,13 +220,19 @@ export class LosslessTreeCrdt {
     return this.#nodes.get(idKey(id));
   }
 
+  /** Add a record under a new id. A record never changes its parent. */
+  #addNode(key, record) {
+    this.#nodes.set(key, record);
+    if (!record.parent) return;
+    const pk = idKey(record.parent);
+    const siblings = this.#childRecords.get(pk);
+    if (siblings) siblings.push(record);
+    else this.#childRecords.set(pk, [record]);
+  }
+
   /** Live children of `parent`, in rendered (SortKey) order. */
   #liveChildren(parent) {
-    const pk = idKey(parent);
-    const kids = [];
-    for (const [, r] of this.#nodes) {
-      if (r.parent && idKey(r.parent) === pk && r.tomb === null) kids.push(r);
-    }
+    const kids = (this.#childRecords.get(idKey(parent)) ?? []).filter((r) => r.tomb === null);
     kids.sort((a, b) => cmpSort(a.sort, b.sort));
     return kids.map((r) => r.id);
   }
@@ -199,13 +240,20 @@ export class LosslessTreeCrdt {
   /** Render the whole document by concatenating live-leaf text in tree order. */
   render() {
     let out = "";
-    const walk = (id) => {
+    // An explicit stack: elements nest as deep as the document does. Children are
+    // pushed in reverse so the first one is rendered next.
+    const stack = [ROOT];
+    while (stack.length > 0) {
+      const id = stack.pop();
       const r = this.#get(id);
-      if (!r) return;
-      if (r.body.kind === "leaf") out += r.body.text.text();
-      else for (const child of this.#liveChildren(id)) walk(child);
-    };
-    walk(ROOT);
+      if (!r) continue;
+      if (r.body.kind === "leaf") {
+        out += r.body.text.text();
+        continue;
+      }
+      const kids = this.#liveChildren(id);
+      for (let i = kids.length - 1; i >= 0; i--) stack.push(kids[i]);
+    }
     return out;
   }
 
@@ -380,46 +428,79 @@ export class LosslessTreeCrdt {
     this.#drainBuffered();
   }
 
+  /**
+   * Apply every buffered op whose dependencies are held.
+   *
+   * The order is that of rescanning the whole buffer until nothing is ready: by
+   * (scan, position in the buffer). An op that is not ready waits under one
+   * missing dependency instead of being rescanned, so a chain delivered in
+   * reverse does not cost one scan per op.
+   */
   #drainBuffered() {
-    for (;;) {
-      let progressed = false;
-      const pending = this.#buffered;
-      this.#buffered = [];
-      for (const op of pending) {
-        if (this.#frontier.contains(op.id)) continue;
-        if (this.#dependenciesReady(op)) {
-          this.#applyOp(op);
-          this.#record(op);
-          progressed = true;
-        } else {
-          this.#buffered.push(op);
-        }
+    const pending = this.#buffered;
+    this.#buffered = [];
+    const waiting = new Map(); // missing dependency -> positions in `pending`
+    let scan = [...pending.keys()]; // positions to look at, a binary min-heap
+    let nextScan = [];
+
+    const visit = (at) => {
+      const op = pending[at];
+      if (this.#frontier.contains(op.id)) return;
+      const missing = this.#missingDependency(op);
+      if (missing !== null) {
+        const waiters = waiting.get(missing);
+        if (waiters) waiters.push(at);
+        else waiting.set(missing, [at]);
+        return;
       }
-      if (!progressed) break;
+      this.#applyOp(op);
+      this.#record(op);
+      const arrived = [`op ${idKey(op.id)}`];
+      if (op.kind.type === "CreateNode") arrived.push(`node ${idKey(op.kind.id)}`);
+      else if (op.kind.type === "SplitLeaf") arrived.push(`node ${idKey(op.kind.new)}`);
+      for (const key of arrived) {
+        for (const waiter of waiting.get(key) ?? []) {
+          if (waiter > at) heapPush(scan, waiter);
+          else nextScan.push(waiter);
+        }
+        waiting.delete(key);
+      }
+    };
+
+    try {
+      while (scan.length > 0) {
+        while (scan.length > 0) visit(heapPop(scan));
+        scan = nextScan.sort((a, b) => a - b); // sorted, so a heap
+        nextScan = [];
+      }
+    } finally {
+      this.#buffered = [...waiting.values()]
+        .flat()
+        .sort((a, b) => a - b)
+        .map((at) => pending[at])
+        .filter((op) => !this.#frontier.contains(op.id));
     }
   }
 
-  #dependenciesReady(op) {
+  /** The key of a node or op that `op` needs and this replica lacks, or `null`. */
+  #missingDependency(op) {
     const k = op.kind;
+    const node = (id) => (this.#get(id) ? null : `node ${idKey(id)}`);
+    const held = (id) => (this.#frontier.contains(id) ? null : `op ${idKey(id)}`);
     switch (k.type) {
       case "CreateNode":
-        return !!this.#get(k.parent);
+        return node(k.parent);
       case "Tombstone":
       case "Reorder":
-        return !!this.#get(k.node);
+        return node(k.node);
       case "LeafEdit":
       case "SplitLeaf":
-        return !!this.#get(k.node) && this.#frontier.contains(k.prev);
+        return node(k.node) ?? held(k.prev);
       case "MergeLeaves":
-        return (
-          !!this.#get(k.left) &&
-          !!this.#get(k.right) &&
-          this.#frontier.contains(k.prevLeft) &&
-          this.#frontier.contains(k.prevRight)
-        );
-      // `false` here means "dependencies have not arrived yet", so the op is
-      // parked in the buffered list and retried. An UNKNOWN op type answered
-      // `false` too, which parked it FOREVER: it never became ready, never
+        return node(k.left) ?? node(k.right) ?? held(k.prevLeft) ?? held(k.prevRight);
+      // A dependency here means "it has not arrived yet", so the op is parked in
+      // the buffered list and retried. An UNKNOWN op type was once taken for
+      // that, which parked it FOREVER: it never became ready, never
       // applied, never surfaced, and the buffered list grew without bound while
       // the two replicas quietly diverged. Silently dropping an op is the one
       // failure a CRDT cannot absorb — convergence is the whole contract — so
@@ -453,7 +534,7 @@ export class LosslessTreeCrdt {
                 text: TextCrdt.fromStr(k.id.peer, k.seed.text),
               }
             : { kind: "element", elementKind: k.seed.kind };
-        this.#nodes.set(idKey(k.id), {
+        this.#addNode(idKey(k.id), {
           id: k.id,
           parent: k.parent,
           sort: k.sort,
@@ -517,7 +598,7 @@ export class LosslessTreeCrdt {
     rec.body = { kind: "leaf", leafKind, text: TextCrdt.fromStr(node.peer, head) };
     rec.textHead = opId;
     if (!this.#get(newNode)) {
-      this.#nodes.set(idKey(newNode), {
+      this.#addNode(idKey(newNode), {
         id: newNode,
         parent,
         sort,
