@@ -70,10 +70,6 @@ fi
 # listed HERE must not also appear in EXCUSED_SCENARIOS — that guard rejects it,
 # because the fixture is never opened and the gap is already reported on this line.
 KNOWN_UNCOVERED=(
-  # Register CRDTs (LWW / MV / PnCounter + the CellCrdt projection bit) are
-  # implemented here, but this binding has no canonical replay for the new
-  # registers corpus yet; the Registers coverage row is `~` until it does.
-  "collections/registers_convergence.json"
   # Phase 0 durable-owner contracts are not implemented in this binding.
   "durable-owner/atomic_crash_boundary.json"
   "durable-owner/inbox_outbox_deduplication.json"

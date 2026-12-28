@@ -95,6 +95,101 @@ export class LwwRegister {
   }
 }
 
+// Raise each peer's count in `into` to the one in `from`.
+function mergeCounts(into, from) {
+  for (const [peer, count] of from) {
+    if (count > (into.get(peer) ?? 0)) into.set(peer, count);
+  }
+}
+
+// Whether version vector `a` has seen everything that `b` has.
+function covers(a, b) {
+  for (const [peer, count] of b) {
+    if ((a.get(peer) ?? 0) < count) return false;
+  }
+  return true;
+}
+
+// Multi-value register: keeps every value that no other write has observed.
+// Each value carries the version vector of its write, which also covers all that
+// the write superseded, so a replica that lags cannot bring an old value back.
+export class MvRegister {
+  #entries = []; // [{ value, clock: Map<peer, count> }], none covered by another
+
+  // A local write by `peer`. It supersedes every value held here.
+  set(value, peer) {
+    const clock = new Map();
+    for (const entry of this.#entries) mergeCounts(clock, entry.clock);
+    clock.set(peer, (clock.get(peer) ?? 0) + 1);
+    this.#entries = [{ value, clock }];
+  }
+
+  // The concurrent values. Their order is not part of the contract.
+  values() {
+    return this.#entries.map((entry) => entry.value);
+  }
+
+  // Returns true iff the set of values changed.
+  mergeFrom(other) {
+    const mine = this.#entries;
+    const added = other.#entries.filter((b) => !mine.some((a) => covers(a.clock, b.clock)));
+    const kept = mine.filter((a) => !added.some((b) => covers(b.clock, a.clock)));
+    this.#entries = [...kept, ...added];
+    const lost = mine.filter((entry) => !kept.includes(entry));
+    const has = (entries, { value }) => entries.some((entry) => valuesEqual(entry.value, value));
+    return (
+      added.some((entry) => !has(mine, entry)) || lost.some((entry) => !has(this.#entries, entry))
+    );
+  }
+
+  clone() {
+    const copy = new MvRegister();
+    copy.#entries = [...this.#entries]; // an entry never changes
+    return copy;
+  }
+}
+
+function countBy(tally, peer, amount) {
+  if (!Number.isSafeInteger(amount) || amount < 0) {
+    throw new RangeError("PnCounter: amount must be a non-negative safe integer");
+  }
+  tally.set(peer, (tally.get(peer) ?? 0) + amount);
+}
+
+const total = (tally) => [...tally.values()].reduce((a, b) => a + b, 0);
+
+// Positive-negative counter: per-peer tallies, merged by maximum.
+export class PnCounter {
+  #up = new Map();
+  #down = new Map();
+
+  increment(peer, amount = 1) {
+    countBy(this.#up, peer, amount);
+  }
+
+  decrement(peer, amount = 1) {
+    countBy(this.#down, peer, amount);
+  }
+
+  value() {
+    return total(this.#up) - total(this.#down);
+  }
+
+  // Returns true iff the value changed.
+  mergeFrom(other) {
+    const before = this.value();
+    mergeCounts(this.#up, other.#up);
+    mergeCounts(this.#down, other.#down);
+    return this.value() !== before;
+  }
+
+  clone() {
+    const copy = new PnCounter();
+    copy.mergeFrom(this);
+    return copy;
+  }
+}
+
 // Structural deep equality (#lzseqstringifyeq): replaces JSON.stringify-based
 // comparison (one of V8's slowest paths) with a typed dispatch that handles the
 // common cases — primitives, Position, arrays, plain objects — without

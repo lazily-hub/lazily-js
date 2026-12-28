@@ -13,6 +13,36 @@ export class Hlc {
   recv(remote: HlcStamp, nowMicros: number): HlcStamp;
 }
 
+/** Last-writer-wins register over the total order of {@link HlcStamp}. */
+export class LwwRegister<V> {
+  value: V;
+  stamp: HlcStamp;
+  constructor(value: V, stamp: HlcStamp);
+  set(value: V, stamp: HlcStamp): boolean;
+  /** Returns whether the value changed. */
+  mergeFrom(other: LwwRegister<V>): boolean;
+}
+
+/** Multi-value register: concurrent writes are all kept. */
+export class MvRegister<V> {
+  set(value: V, peer: number): void;
+  /** The concurrent values, in no particular order. */
+  values(): V[];
+  /** Returns whether the set of values changed. */
+  mergeFrom(other: MvRegister<V>): boolean;
+  clone(): MvRegister<V>;
+}
+
+/** Counter with per-peer increments and decrements, merged by maximum. */
+export class PnCounter {
+  increment(peer: number, amount?: number): void;
+  decrement(peer: number, amount?: number): void;
+  value(): number;
+  /** Returns whether the value changed. */
+  mergeFrom(other: PnCounter): boolean;
+  clone(): PnCounter;
+}
+
 export class Position {
   readonly frac: number[];
   readonly peer: number;
