@@ -127,7 +127,7 @@ function parseState(id, raw) {
   if (obj.kind !== undefined && obj.kind !== null) {
     if (!STATE_KINDS.has(obj.kind)) {
       throw new TypeError(
-        `state ${id}: unknown kind \`${obj.kind}\` ` +
+        `state ${id}: unknown kind \`${typeof obj.kind === "object" ? "object" : obj.kind}\` ` +
           `(expected one of ${[...STATE_KINDS].join(", ")})`,
       );
     }
@@ -156,11 +156,47 @@ function parseState(id, raw) {
   return { id, parent, kind, history, initial, default: defaultTarget, transitions, entry, exit };
 }
 
-function computeDepth(states, id, current, depth) {
-  depth.set(id, current);
-  for (const def of states.values()) {
-    if (def.parent === id) {
-      computeDepth(states, def.id, current + 1, depth);
+/** The depth of every state below `root`, in document pre-order. */
+function computeDepth(root, children) {
+  const depth = new Map();
+  const stack = [[root, 0]];
+  while (stack.length > 0) {
+    const [id, current] = stack.pop();
+    depth.set(id, current);
+    const kids = children.get(id) ?? [];
+    for (let i = kids.length - 1; i >= 0; i--) stack.push([kids[i], current + 1]);
+  }
+  return depth;
+}
+
+/** The states that entering `id` by default enters right below it. */
+function enteredNext(states, children, id) {
+  const node = states.get(id);
+  if (node?.kind === "compound") return node.initial === null ? [] : [node.initial];
+  if (node?.kind === "parallel") return children.get(id) ?? [];
+  return [];
+}
+
+/** Refuse `initial` states that lead back to themselves. */
+function checkDefaultEntry(states, children) {
+  const done = new Set();
+  for (const start of states.keys()) {
+    if (done.has(start)) continue;
+    const entered = new Set([start]);
+    const path = [{ id: start, following: enteredNext(states, children, start), next: 0 }];
+    while (path.length > 0) {
+      const top = path[path.length - 1];
+      if (top.next === top.following.length) {
+        path.pop();
+        entered.delete(top.id);
+        done.add(top.id);
+        continue;
+      }
+      const id = top.following[top.next++];
+      if (entered.has(id)) throw new TypeError(`state ${id}: initial states form a cycle`);
+      if (done.has(id)) continue;
+      entered.add(id);
+      path.push({ id, following: enteredNext(states, children, id), next: 0 });
     }
   }
 }
@@ -272,8 +308,14 @@ export class ChartDef {
       }
     }
 
-    const depth = new Map();
-    computeDepth(states, root, 0, depth);
+    const depth = computeDepth(root, children);
+    if (depth.size !== states.size) {
+      // Every parent is declared and only the root has none, so a state that is
+      // not below the root is below a cycle.
+      const id = [...states.keys()].find((state) => !depth.has(state));
+      throw new TypeError(`state ${id}: parent states form a cycle`);
+    }
+    checkDefaultEntry(states, children);
 
     return new ChartDef({ states, children, order, depth, root });
   }
@@ -321,26 +363,42 @@ export class ChartDef {
 }
 
 function enterSubtree(def, state, enter, actions) {
-  const node = def.states.get(state);
-  enter.add(state);
-  if (actions && node) {
-    for (const a of node.entry) actions.push(a);
+  const stack = [state];
+  while (stack.length > 0) {
+    const id = stack.pop();
+    enter.add(id);
+    if (actions) {
+      for (const a of def.states.get(id)?.entry ?? []) actions.push(a);
+    }
+    const next = enteredNext(def.states, def.children, id);
+    for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
   }
-  if (!node) return;
-  switch (node.kind) {
-    case "compound":
-      if (node.initial !== null) {
-        enterSubtree(def, node.initial, enter, actions);
-      }
-      break;
-    case "parallel":
-      for (const region of def.children.get(state) ?? []) {
-        enterSubtree(def, region, enter, actions);
-      }
-      break;
-    default:
-      break;
+}
+
+/**
+ * The states of `config` that are proper descendants of `anc`.
+ *
+ * Remembers the answer for every state on the way up, so that a deep
+ * configuration costs one step per state and not one climb per state.
+ */
+function activeBelow(def, anc, config) {
+  const inside = new Map([
+    [null, false],
+    [anc, true],
+  ]);
+  const below = new Set();
+  for (const state of config) {
+    const climbed = [];
+    let cur = state;
+    while (!inside.has(cur)) {
+      climbed.push(cur);
+      cur = def.states.get(cur)?.parent ?? null;
+    }
+    const found = inside.get(cur);
+    for (const id of climbed) inside.set(id, found);
+    if (found && state !== anc) below.add(state);
   }
+  return below;
 }
 
 /** Path from just-below `lca` down to `target` (exclusive lca, inclusive target). */
@@ -371,11 +429,7 @@ function recordRegion(def, region, histChild, config, history) {
     }
   } else {
     // Record every active state strictly below `region`.
-    const set = new Set();
-    for (const s of config) {
-      if (def.isProperDescendant(s, region)) set.add(s);
-    }
-    history.set(histChild, { kind: "deep", set });
+    history.set(histChild, { kind: "deep", set: activeBelow(def, region, config) });
   }
 }
 
@@ -555,10 +609,7 @@ function computeExitEnter(def, source, transition, leaf, config, history) {
   const lca = internal ? source : def.lca(leaf, target);
 
   // Exit set: active proper-descendants of the lca.
-  const exitSet = new Set();
-  for (const s of config) {
-    if (def.isProperDescendant(s, lca)) exitSet.add(s);
-  }
+  const exitSet = activeBelow(def, lca, config);
 
   // Enter set.
   const enter = new Set();

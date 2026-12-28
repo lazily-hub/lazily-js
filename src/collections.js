@@ -123,11 +123,7 @@ export class SourceMap {
   }
 
   snapshot() {
-    const values = {};
-    for (const [key, value] of this.values) {
-      values[key] = value;
-    }
-    return { order: [...this.order], values };
+    return { order: [...this.order], values: Object.fromEntries(this.values) };
   }
 
   // Dispatch a fixture op; returns the invalidation report
@@ -292,19 +288,23 @@ export function reconcileCollections(prior, target) {
 // returns an invalidation report scoped to the **affected path only** — a
 // reader at any other path observes no change, which is what makes the
 // per-level independence invariant observable.
-function buildNode(spec) {
-  const rawChildren = (spec && spec.children) || {};
-  const order = Array.isArray(rawChildren.order) ? [...rawChildren.order] : [];
-  const childSpecs = rawChildren.values ?? {};
-  const childNodes = {};
-  for (const key of order) {
-    childNodes[key] = buildNode(childSpecs[key]);
+//
+// Building and copying a tree work through a list of the nodes found so far and
+// not by recursion: a document decides how deep it nests.
+function buildNode(rootSpec) {
+  if (rootSpec instanceof TreeNode) return rootSpec;
+  // A node whose children are still specs.
+  const open = (spec) =>
+    new TreeNode(spec && spec.id, spec && spec.value, new SourceMap((spec && spec.children) || {}));
+  const found = [open(rootSpec)];
+  for (const { children } of found) {
+    for (const [key, spec] of children.values) {
+      const child = open(spec);
+      children.values.set(key, child);
+      found.push(child);
+    }
   }
-  return new TreeNode(
-    spec && spec.id,
-    spec && spec.value,
-    new SourceMap({ order, values: childNodes }),
-  );
+  return found[0];
 }
 
 export class TreeNode {
@@ -315,22 +315,20 @@ export class TreeNode {
   }
 
   snapshot() {
-    const childOrder = this.children.order;
-    const childValues = {};
-    for (const key of childOrder) {
-      childValues[key] = this.children.get(key).snapshot();
+    const found = [{ ...this }];
+    for (const node of found) {
+      const { children } = node;
+      const values = {};
+      node.children = { order: children.keys(), values };
+      for (const key of children.order) found.push((values[key] = { ...children.get(key) }));
     }
-    return {
-      id: this.id,
-      value: this.value,
-      children: { order: [...childOrder], values: childValues },
-    };
+    return found[0];
   }
 }
 
 export class SourceTree {
   constructor(rootSpec) {
-    this.root = rootSpec instanceof TreeNode ? rootSpec : buildNode(rootSpec);
+    this.root = buildNode(rootSpec);
     Object.freeze(this);
   }
 
@@ -365,10 +363,7 @@ export class SourceTree {
     if (keys.length === 0) {
       throw new RangeError("SourceTree path must have at least one key");
     }
-    const parentPath = keys.slice(0, -1);
-    const key = keys[keys.length - 1];
-    const parent = parentPath.length === 0 ? this.root : this.#nodeAtOrThrow(parentPath);
-    return { parent, key, parentPath };
+    return { parent: this.#nodeAtOrThrow(keys.slice(0, -1)), key: keys[keys.length - 1] };
   }
 
   getValue(path) {
@@ -407,8 +402,7 @@ export class SourceTree {
 
   insertChild(path, key, childSpec, at = "end") {
     const parent = this.#nodeAtOrThrow(path);
-    const node = childSpec instanceof TreeNode ? childSpec : buildNode(childSpec);
-    parent.children.insert(key, node, at);
+    parent.children.insert(key, buildNode(childSpec), at);
     return { path: Array.isArray(path) ? path : [path], value: [], membership: true, order: true };
   }
 

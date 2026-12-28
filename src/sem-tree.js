@@ -13,115 +13,99 @@
 
 import { Context } from "./reactive.js";
 
-class SemNode {
-  constructor(id, value, ctx) {
-    this.id = id;
-    this.valueCell = ctx.source(value);
-    this.childKeysCell = ctx.source([]); // array of child ids (reactive membership/order)
-    this.childSlots = new Map(); // child id -> Computed (captured at build)
-    this.slot = null; // guarded Computed for this node's derived value
-  }
-}
-
 export class SemTree {
   #ctx;
-  #nodes = new Map(); // id -> SemNode
-  #rootId;
-  #fold;
+  #nodes = new Map(); // id -> node
+  #root;
 
   constructor(ctx, rootSpec, fold) {
     this.#ctx = ctx;
-    this.#fold = fold;
-    this.#rootId = rootSpec.id;
-    this.#build(rootSpec);
+    // Every node of the document, in the order they are found: a list and not a
+    // recursion, because the document decides how deep it nests.
+    const found = [(this.#root = { spec: rootSpec })];
+    for (const node of found) {
+      const { value, id, children } = node.spec;
+      const kids = [];
+      const specs = children?.values ?? {};
+      for (const key of children?.order ?? Object.keys(specs)) {
+        if (specs[key]) {
+          const kid = { spec: specs[key] };
+          kids.push(kid);
+          found.push(kid);
+        }
+      }
+      this.#nodes.set(id, node);
+      node.value = ctx.source(value);
+      node.kids = ctx.source(kids); // array of nodes (reactive membership/order)
+      // The guarded derived value: subscribes to own value cell, own child-list
+      // cell, and each present child's derived slot.
+      node.slot = ctx.computed((c) => {
+        const v = c.get(node.value);
+        const kids = c.get(node.kids);
+        // Compute the uncached nodes below first, children before parents and left
+        // to right, so that no read nests deeper than one level. The first loop
+        // finds them parents first and right to left.
+        const stack = [];
+        const order = [];
+        for (let next = node; next; next = stack.pop()) {
+          order.push(next);
+          for (const kid of ctx.get(next.kids)) if (!ctx.isSet(kid.slot)) stack.push(kid);
+        }
+        while (order[1]) ctx.get(order.pop().slot);
+        return fold(
+          v,
+          kids.map((kid) => c.get(kid.slot)),
+        );
+      });
+    }
   }
 
   static build(ctx, rootSpec, fold) {
     return new SemTree(ctx, rootSpec, fold);
   }
 
-  #build(spec) {
-    const node = new SemNode(spec.id, spec.value, this.#ctx);
-    this.#nodes.set(spec.id, node);
-    const childOrder = [];
-    const children = (spec.children && spec.children.values) ?? {};
-    const order = (spec.children && spec.children.order) ?? Object.keys(children);
-    for (const childKey of order) {
-      const childSpec = children[childKey];
-      if (!childSpec) {
-        continue;
-      }
-      const childNode = this.#build(childSpec);
-      childOrder.push(childSpec.id);
-      node.childSlots.set(childSpec.id, childNode.slot);
+  #node(id, role) {
+    const node = this.#nodes.get(id);
+    if (!node) {
+      throw new RangeError(`SemTree ${role} not present: ${String(id)}`);
     }
-    // Set the child-list cell BEFORE registering the memo so the memo observes it.
-    this.#ctx.set(node.childKeysCell, childOrder);
-    // Register the memo slot: subscribes to own value cell, own child-list cell,
-    // and each present child's derived slot.
-    const ctx = this.#ctx;
-    const fold = this.#fold;
-    const self = this;
-    node.slot = ctx.computed((c) => {
-      const v = c.get(node.valueCell);
-      const kids = c.get(node.childKeysCell);
-      const ds = [];
-      for (const kid of kids) {
-        const childSlot = node.childSlots.get(kid);
-        if (childSlot) {
-          ds.push(c.get(childSlot));
-        }
-      }
-      return fold(v, ds);
-    });
     return node;
   }
 
   // Edit a node's value cell. Only the ancestor chain recomputes.
   setValue(id, value) {
-    const node = this.#nodes.get(id);
-    if (!node) {
-      throw new RangeError(`SemTree node not present: ${String(id)}`);
-    }
-    this.#ctx.set(node.valueCell, value);
+    this.#ctx.set(this.#node(id, "node").value, value);
   }
 
   // Remove a child from its parent's child-list cell. The parent re-folds over
   // the remaining children (covered by incrementality).
   removeChild(parentId, childId) {
-    const parent = this.#nodes.get(parentId);
-    if (!parent) {
-      throw new RangeError(`SemTree parent not present: ${String(parentId)}`);
-    }
-    const kids = this.#ctx.get(parent.childKeysCell).filter((k) => k !== childId);
-    this.#ctx.set(parent.childKeysCell, kids);
+    const { kids } = this.#node(parentId, "parent");
+    this.#ctx.set(
+      kids,
+      this.#ctx.get(kids).filter((kid) => kid.spec.id !== childId),
+    );
   }
 
   // Reactive read of the root derived value.
   value() {
-    return this.#ctx.get(this.#nodes.get(this.#rootId).slot);
+    return this.#ctx.get(this.#root.slot);
   }
 
   // Reactive read at a node id.
   nodeValue(id) {
-    const node = this.#nodes.get(id);
-    if (!node) {
-      return undefined;
-    }
-    return this.#ctx.get(node.slot);
+    const slot = this.#nodes.get(id)?.slot;
+    return slot && this.#ctx.get(slot);
   }
 
   // Whether a node's derived slot currently has a fresh cached value (testing).
   isCached(id) {
-    const node = this.#nodes.get(id);
-    if (!node) {
-      return false;
-    }
-    return this.#ctx.isSet(node.slot);
+    const slot = this.#nodes.get(id)?.slot;
+    return !!slot && this.#ctx.isSet(slot);
   }
 
   rootHandle() {
-    return this.#nodes.get(this.#rootId).slot;
+    return this.#root.slot;
   }
 
   nodeHandle(id) {

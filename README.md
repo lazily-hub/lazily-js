@@ -828,10 +828,10 @@ npm run test:size        # gate: fails CI if any entry exceeds its budget
 
 | Import | Size | Budget |
 |---|---:|---:|
-| reactive: Context | 3.62 KB ✓ | 3.65 KB |
+| reactive: Context | 3.63 KB ✓ | 3.65 KB |
 | reactive: Context + handles + defaultEqual | 3.63 KB ✓ | 3.65 KB |
 | state-machine: StateMachine | 274 B ✓ | 280 B |
-| sem-tree: SemTree | 503 B ✓ | 512 B |
+| sem-tree: SemTree | 490 B ✓ | 512 B |
 | stable-id: contentHash | 152 B ✓ | 152 B |
 | collections: SourceMap + SourceTree + reconcileCollections | 1.64 KB ✓ | 1.65 KB |
 | index: PROTOCOL_ID + Snapshot (tree-shaken kitchen sink) | 2.52 KB ✓ | 2.52 KB |

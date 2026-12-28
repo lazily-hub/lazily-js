@@ -158,13 +158,23 @@ export function align(oldBlocks, newBlocks) {
   const oldUsed = new Array(oldBlocks.length).fill(false);
   const newMatches = new Array(newBlocks.length).fill(null);
 
+  // The old indices per key, greatest first, so that `pop` yields the lowest one
+  // that is unused.
+  const oldByKey = new Map();
+  for (let oi = oldBlocks.length - 1; oi >= 0; oi--) {
+    const key = oldKeys[oi].asString();
+    const indices = oldByKey.get(key);
+    if (indices) {
+      indices.push(oi);
+    } else {
+      oldByKey.set(key, [oi]);
+    }
+  }
   for (let ni = 0; ni < newBlocks.length; ni++) {
-    for (let oi = 0; oi < oldBlocks.length; oi++) {
-      if (!oldUsed[oi] && newKeys[ni].equals(oldKeys[oi])) {
-        oldUsed[oi] = true;
-        newMatches[ni] = Match.same(oi);
-        break;
-      }
+    const oi = oldByKey.get(newKeys[ni].asString())?.pop();
+    if (oi !== undefined) {
+      oldUsed[oi] = true;
+      newMatches[ni] = Match.same(oi);
     }
   }
 

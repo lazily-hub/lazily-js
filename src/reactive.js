@@ -865,11 +865,7 @@ function createContext(opts = {}) {
     if (roots.length === 0) {
       return;
     }
-    const effects = markFrontier(roots);
-    for (let i = 0; i < effects.length; i++) {
-      scheduleEffect(effects[i][0], effects[i][1]);
-    }
-    if (batchDepth === 0 && effects.length > 0) {
+    if (invalidateFrontier(roots) && batchDepth === 0) {
       flushEffects();
     }
   }
@@ -909,10 +905,7 @@ function createContext(opts = {}) {
         }
       }
     }
-    const effects = markFrontier(roots);
-    for (let i = 0; i < effects.length; i++) {
-      scheduleEffect(effects[i][0], effects[i][1]);
-    }
+    invalidateFrontier(roots);
     flushEffects();
   }
 
@@ -1283,9 +1276,6 @@ function createContext(opts = {}) {
   // downstream teardown in {@link disposeSlot}/{@link disposeCell}.
   function removeDependencyEdge(parentId, depId) {
     const parentKind = kinds[parentId];
-    if (parentKind === KIND_NONE) {
-      return;
-    }
     if (parentKind === KIND_SLOT || parentKind === KIND_EFFECT) {
       const parent = nodes[parentId];
       if (parent.dependencies === null) {
@@ -1300,43 +1290,53 @@ function createContext(opts = {}) {
 
   // -- Internals: refresh / recompute (pull-based, glitch-free) ----------
 
+  // Bring a slot up to date, its dependencies first; returns whether its value
+  // changed. The slots waiting for a dependency are a linked list and not a
+  // recursion, because a graph built from a document is as deep as the document.
   function refreshSlot(id) {
-    if (kinds[id] !== KIND_SLOT) {
-      return false;
-    }
-    const node = nodes[id];
-    const f = flags[id];
-    // hasValue && !dirty && !forceRecompute → cached, nothing to do.
-    if ((f & F_HAS_VALUE) !== 0 && (f & (F_DIRTY | F_FORCE_RECOMPUTE)) === 0) {
-      return false;
-    }
-    if ((f & F_IN_PROGRESS) !== 0) {
-      throw new Error(
-        `lazily: circular dependency detected at slot ${id}; a computed/memo slot depends on itself`,
-      );
-    }
-    flags[id] = f | F_IN_PROGRESS;
+    let top = null;
     try {
-      let dependencyChanged = false;
-      const deps = node.dependencies;
-      if (deps !== null) {
-        for (let i = 0; i < deps.length; i++) {
-          const dep = deps[i];
-          if (kinds[dep] === KIND_SLOT && refreshSlot(dep)) {
-            dependencyChanged = true;
+      for (;;) {
+        const f = flags[id];
+        // hasValue && !dirty && !forceRecompute → cached, nothing to do.
+        if (
+          kinds[id] === KIND_SLOT &&
+          ((f & F_HAS_VALUE) === 0 || (f & (F_DIRTY | F_FORCE_RECOMPUTE)) !== 0)
+        ) {
+          if ((f & F_IN_PROGRESS) !== 0) {
+            throw new Error(
+              `lazily: circular dependency detected at slot ${id}; a computed/memo slot depends on itself`,
+            );
           }
+          flags[id] = f | F_IN_PROGRESS;
+          top = {
+            id,
+            f,
+            node: nodes[id],
+            next: 0,
+            changed: (f & F_HAS_VALUE) === 0 || (f & F_FORCE_RECOMPUTE) !== 0,
+            up: top,
+          };
+        } else if (top === null) {
+          return false;
         }
+        while (top.next >= (top.node.dependencies?.length ?? 0)) {
+          id = top.id;
+          // Without a changed dependency, only clear the flags.
+          const changed = top.changed && recomputeSlotNow(id, top.node, top.f);
+          flags[id] &= ~(F_DIRTY | F_FORCE_RECOMPUTE | F_IN_PROGRESS);
+          top = top.up;
+          if (top === null) {
+            return changed;
+          }
+          top.changed ||= changed;
+        }
+        id = top.node.dependencies[top.next++];
       }
-      const needsRecompute =
-        (f & F_HAS_VALUE) === 0 || (f & F_FORCE_RECOMPUTE) !== 0 || dependencyChanged;
-      if (!needsRecompute) {
-        // Clear dirty/forceRecompute; the finally clears inProgress.
-        flags[id] &= ~(F_DIRTY | F_FORCE_RECOMPUTE);
-        return false;
-      }
-      return recomputeSlotNow(id, node, f);
     } finally {
-      flags[id] &= ~F_IN_PROGRESS;
+      for (; top !== null; top = top.up) {
+        flags[top.id] &= ~F_IN_PROGRESS;
+      }
     }
   }
 
@@ -1392,10 +1392,8 @@ function createContext(opts = {}) {
     // `slotEquals` side table (true = equal = suppress); everything else uses the
     // natural `defaultEqual`. Guarded by size so an ordinary computed pays nothing.
     const unchanged = isMemo && hadValue && slotGuardEqual(id, node.value, result);
-    // Clear dirty/forceRecompute for the next cycle. Use `&=` (not assignment
-    // from `f`) so F_IN_PROGRESS — set by the caller and cleared by its finally
-    // — stays set for the duration of the recompute (cycle detection).
-    flags[id] &= ~(F_DIRTY | F_FORCE_RECOMPUTE);
+    // The caller clears dirty/forceRecompute, together with F_IN_PROGRESS, which
+    // stays set for the duration of the recompute (cycle detection).
     if (unchanged) {
       return false;
     }
@@ -1416,16 +1414,16 @@ function createContext(opts = {}) {
    */
   function invalidateDependentsNow(id) {
     const kind = kinds[id];
-    let roots;
-    if (kind === KIND_CELL || kind === KIND_SLOT) {
-      const dependents = nodes[id].dependents;
-      if (dependents === null) {
-        return false;
-      }
-      roots = dependents;
-    } else {
+    if (kind !== KIND_CELL && kind !== KIND_SLOT) {
       return false;
     }
+    const dependents = nodes[id].dependents;
+    return dependents !== null && invalidateFrontier(dependents);
+  }
+
+  // Mark the cones of `roots` dirty and schedule the effects they reach; returns
+  // whether there were any.
+  function invalidateFrontier(roots) {
     const effects = markFrontier(roots);
     for (let i = 0; i < effects.length; i++) {
       scheduleEffect(effects[i][0], effects[i][1]);
@@ -1461,10 +1459,7 @@ function createContext(opts = {}) {
     // direct test can be written against.
     disposalDepth++;
     try {
-      const effects = markFrontier(dependents);
-      for (let i = 0; i < effects.length; i++) {
-        scheduleEffect(effects[i][0], effects[i][1]);
-      }
+      invalidateFrontier(dependents);
     } finally {
       disposalDepth--;
     }
@@ -1630,7 +1625,7 @@ function createContext(opts = {}) {
     if (deps !== null) {
       for (let i = 0; i < deps.length; i++) {
         const dep = deps[i];
-        if (kinds[dep] === KIND_SLOT && refreshSlot(dep)) {
+        if (refreshSlot(dep)) {
           return true;
         }
       }

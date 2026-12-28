@@ -59,88 +59,97 @@ function stringify(value) {
   return value;
 }
 
-function validateArg(value, signals, inEffect) {
-  if (isObject(value)) validateExpr(value, signals, inEffect);
-  else literal(value);
-}
-
-function validateCall(args, signals, inEffect) {
+/** Validate a call apart from its arguments. */
+function validateCall(args, inEffect) {
   if (args.length === 0) fail("call takes a name");
   if (typeof args[0] !== "string") fail("call name must be a string");
   const name = args[0];
   if (!CALLS.has(name)) fail(`unknown call \`${name}\``);
-  const rest = args.slice(1);
+  const count = args.length - 1;
   if (name === "event") {
-    if (rest.length !== 0) fail("event takes no arguments");
+    if (count !== 0) fail("event takes no arguments");
     if (!inEffect) fail("event is illegal outside an effect");
   } else if (name === "not") {
-    if (rest.length !== 1) fail("not takes one boolean");
-    validateArg(rest[0], signals, inEffect);
+    if (count !== 1) fail("not takes one boolean");
   } else if (name === "add") {
-    if (rest.length < 2) fail("add takes two or more integers");
-    for (const arg of rest) validateArg(arg, signals, inEffect);
+    if (count < 2) fail("add takes two or more integers");
   } else if (name === "len") {
-    if (rest.length !== 1) fail("len takes one string");
-    validateArg(rest[0], signals, inEffect);
+    if (count !== 1) fail("len takes one string");
   }
 }
 
-function validateExpr(expr, signals, inEffect) {
-  if (!isObject(expr)) fail("expression must be an object");
-  allow(expr, ["op", "args"], "expression");
-  const op = reqStr(expr, "op", "expression");
-  if (!EXPR_OPS.has(op)) fail(`unknown expression op \`${op}\``);
-  const args = req(expr, "args", "expression");
-  if (!Array.isArray(args)) fail("expression args must be an array");
-  if (op === "lit") {
-    if (args.length !== 1) fail("lit takes one literal");
-    literal(args[0]);
-  } else if (op === "ref") {
-    if (args.length !== 1 || typeof args[0] !== "string") fail("ref takes one signal id");
-    if (!signals.has(args[0])) fail(`unknown signal \`${args[0]}\``);
-  } else if (op === "call") {
-    validateCall(args, signals, inEffect);
-  } else if (op === "if") {
-    if (args.length !== 3) fail("if takes three arguments");
-    for (const arg of args) validateArg(arg, signals, inEffect);
-  } else if (op === "eq") {
-    if (args.length !== 2) fail("eq takes two arguments");
-    for (const arg of args) validateArg(arg, signals, inEffect);
-  } else if (op === "concat") {
-    for (const arg of args) validateArg(arg, signals, inEffect);
-  } else if (op === "trim") {
-    if (args.length !== 1) fail("trim takes one value");
-    validateArg(args[0], signals, inEffect);
+function pushReversed(stack, items, first = 0) {
+  for (let i = items.length - 1; i >= first; i--) stack.push(items[i]);
+}
+
+/**
+ * Validate an expression or a literal, in document order. An explicit stack,
+ * because expressions nest as deep as their document.
+ */
+function validateArg(value, signals, inEffect) {
+  const stack = [value];
+  while (stack.length > 0) {
+    const expr = stack.pop();
+    if (!isObject(expr)) {
+      literal(expr);
+      continue;
+    }
+    allow(expr, ["op", "args"], "expression");
+    const op = reqStr(expr, "op", "expression");
+    if (!EXPR_OPS.has(op)) fail(`unknown expression op \`${op}\``);
+    const args = req(expr, "args", "expression");
+    if (!Array.isArray(args)) fail("expression args must be an array");
+    if (op === "lit") {
+      if (args.length !== 1) fail("lit takes one literal");
+      literal(args[0]);
+    } else if (op === "ref") {
+      if (args.length !== 1 || typeof args[0] !== "string") fail("ref takes one signal id");
+      if (!signals.has(args[0])) fail(`unknown signal \`${args[0]}\``);
+    } else if (op === "call") {
+      validateCall(args, inEffect);
+      pushReversed(stack, args, 1);
+    } else {
+      if (op === "if" && args.length !== 3) fail("if takes three arguments");
+      if (op === "eq" && args.length !== 2) fail("eq takes two arguments");
+      if (op === "trim" && args.length !== 1) fail("trim takes one value");
+      pushReversed(stack, args);
+    }
   }
 }
 
 function validateEffect(effect, signals, hasChart) {
-  if (!isObject(effect)) fail("effect must be an object");
-  allow(effect, ["op", "args"], "effect");
-  const op = reqStr(effect, "op", "effect");
-  if (!EFFECT_OPS.has(op)) fail(`unknown effect op \`${op}\``);
-  const args = req(effect, "args", "effect");
-  if (!Array.isArray(args)) fail("effect args must be an array");
-  if (op === "set") {
-    if (args.length !== 2 || typeof args[0] !== "string") fail("set takes a signal id and a value");
-    if (!signals.has(args[0])) fail(`unknown signal \`${args[0]}\``);
-    validateArg(args[1], signals, true);
-  } else if (op === "send") {
-    if (!hasChart) fail("send requires a chart");
-    if ((args.length !== 1 && args.length !== 2) || typeof args[0] !== "string") {
-      fail("send takes an event name and an optional payload");
+  const stack = [effect];
+  while (stack.length > 0) {
+    const doc = stack.pop();
+    if (!isObject(doc)) fail("effect must be an object");
+    allow(doc, ["op", "args"], "effect");
+    const op = reqStr(doc, "op", "effect");
+    if (!EFFECT_OPS.has(op)) fail(`unknown effect op \`${op}\``);
+    const args = req(doc, "args", "effect");
+    if (!Array.isArray(args)) fail("effect args must be an array");
+    if (op === "set") {
+      if (args.length !== 2 || typeof args[0] !== "string") {
+        fail("set takes a signal id and a value");
+      }
+      if (!signals.has(args[0])) fail(`unknown signal \`${args[0]}\``);
+      validateArg(args[1], signals, true);
+    } else if (op === "send") {
+      if (!hasChart) fail("send requires a chart");
+      if ((args.length !== 1 && args.length !== 2) || typeof args[0] !== "string") {
+        fail("send takes an event name and an optional payload");
+      }
+      if (args.length === 2) validateArg(args[1], signals, true);
+    } else if (op === "batch") {
+      if (args.length === 0) fail("batch takes one or more effects");
+      pushReversed(stack, args);
     }
-    if (args.length === 2) validateArg(args[1], signals, true);
-  } else if (op === "batch") {
-    if (args.length === 0) fail("batch takes one or more effects");
-    for (const nested of args) validateEffect(nested, signals, hasChart);
   }
 }
 
 function standingExpr(value, signals) {
   if (typeof value === "string") return { op: "lit", args: [value] };
   if (isObject(value)) {
-    validateExpr(value, signals, false);
+    validateArg(value, signals, false);
     return value;
   }
   fail("text must be a string or an expression");
@@ -149,7 +158,7 @@ function standingExpr(value, signals) {
 function standingFlag(field, value, signals) {
   if (typeof value === "boolean") return { op: "lit", args: [value] };
   if (isObject(value)) {
-    validateExpr(value, signals, false);
+    validateArg(value, signals, false);
     return value;
   }
   fail(`${field} must be a boolean or an expression`);
@@ -191,78 +200,113 @@ function parseLayout(id, value) {
 }
 
 function checkTree(root, nodes) {
-  const stack = new Set();
+  const onPath = new Set();
   const done = new Set();
-  const walk = (id) => {
-    if (stack.has(id)) fail(`children cycle at \`${id}\``);
+  // The nodes from the root to the current one, with their next child.
+  const path = [];
+  const enter = (id) => {
+    if (onPath.has(id)) fail(`children cycle at \`${id}\``);
     if (done.has(id)) fail(`node \`${id}\` has more than one parent`);
-    stack.add(id);
-    for (const child of nodes[id].children) {
-      if (!Object.hasOwn(nodes, child)) fail(`children name unknown node \`${child}\``);
-      walk(child);
-    }
-    stack.delete(id);
-    done.add(id);
+    onPath.add(id);
+    path.push({ id, children: nodes[id].children, next: 0 });
   };
-  walk(root);
+  enter(root);
+  while (path.length > 0) {
+    const top = path[path.length - 1];
+    if (top.next === top.children.length) {
+      path.pop();
+      onPath.delete(top.id);
+      done.add(top.id);
+      continue;
+    }
+    const child = top.children[top.next++];
+    if (!Object.hasOwn(nodes, child)) fail(`children name unknown node \`${child}\``);
+    enter(child);
+  }
   if (done.size !== Object.keys(nodes).length) fail("a node is not reachable from root");
 }
 
+/** An operation that has not seen all its arguments. */
+class Pending {
+  constructor(op, args, first) {
+    this.op = op;
+    this.args = args;
+    this.next = first;
+    this.seen = [];
+  }
+
+  /** The next argument to evaluate. */
+  take() {
+    return this.args[this.next++];
+  }
+
+  /** Take the value of the latest argument; returns whether it was the last. */
+  accept(value) {
+    const { op } = this;
+    if (op === "if" && typeof value !== "boolean") fail("if condition must be a boolean");
+    if (op === "not" && typeof value !== "boolean") fail("not expects a boolean");
+    if (op === "add" && typeof value !== "number") fail("add expects integers");
+    if (op === "len" && typeof value !== "string") fail("len expects a string");
+    this.seen.push(value);
+    return op === "if" || this.next === this.args.length;
+  }
+
+  /** The value of the operation, for every one but `if`. */
+  result() {
+    const { op, seen } = this;
+    if (op === "eq") return Object.is(seen[0], seen[1]);
+    if (op === "concat") return seen.map(stringify).join("");
+    if (op === "trim") return stringify(seen[0]).trim();
+    if (op === "not") return !seen[0];
+    if (op === "add") return seen.reduce((sum, value) => sum + value, 0);
+    return [...seen[0]].length;
+  }
+}
+
+/**
+ * Evaluate a validated expression or a literal. Expressions nest as deep as their
+ * document, so the operations that wait for an argument are on a stack.
+ */
 function evalArg(value, read, payload) {
-  return isObject(value) ? evalExpr(value, read, payload) : literal(value);
-}
-
-function evalCall(args, read, payload) {
-  if (args.length === 0 || typeof args[0] !== "string") fail("call takes a name");
-  const rest = args.slice(1);
-  if (args[0] === "event") {
-    if (rest.length !== 0) fail("event takes no arguments");
-    if (payload === undefined) fail("event is illegal outside an effect");
-    return payload;
-  }
-  if (args[0] === "not") {
-    if (rest.length !== 1) fail("not takes one boolean");
-    const value = evalArg(rest[0], read, payload);
-    if (typeof value !== "boolean") fail("not expects a boolean");
-    return !value;
-  }
-  if (args[0] === "add") {
-    if (rest.length < 2) fail("add takes two or more integers");
-    let sum = 0;
-    for (const arg of rest) {
-      const value = evalArg(arg, read, payload);
-      if (typeof value !== "number") fail("add expects integers");
-      sum += value;
+  const waiting = [];
+  for (;;) {
+    let result;
+    if (!isObject(value)) {
+      result = literal(value);
+    } else {
+      const { op, args } = value;
+      if (op === "lit") {
+        result = literal(args[0]);
+      } else if (op === "ref") {
+        result = read(args[0]);
+      } else if (op === "call" && args[0] === "event") {
+        if (payload === undefined) fail("event is illegal outside an effect");
+        result = payload;
+      } else if (op === "concat" && args.length === 0) {
+        result = "";
+      } else {
+        const pending = op === "call" ? new Pending(args[0], args, 1) : new Pending(op, args, 0);
+        waiting.push(pending);
+        value = pending.take();
+        continue;
+      }
     }
-    return sum;
+    for (;;) {
+      if (waiting.length === 0) return result;
+      const top = waiting[waiting.length - 1];
+      if (!top.accept(result)) {
+        value = top.take();
+        break;
+      }
+      waiting.pop();
+      if (top.op === "if") {
+        // The branch takes the place of the `if`.
+        value = top.args[result ? 1 : 2];
+        break;
+      }
+      result = top.result();
+    }
   }
-  if (args[0] === "len") {
-    if (rest.length !== 1) fail("len takes one string");
-    const value = evalArg(rest[0], read, payload);
-    if (typeof value !== "string") fail("len expects a string");
-    return [...value].length;
-  }
-  fail(`unknown call \`${args[0]}\``);
-}
-
-function evalExpr(expr, read, payload) {
-  const args = expr.args;
-  if (expr.op === "lit") return literal(args[0]);
-  if (expr.op === "ref") return read(args[0]);
-  if (expr.op === "call") return evalCall(args, read, payload);
-  if (expr.op === "if") {
-    const cond = evalArg(args[0], read, payload);
-    if (typeof cond !== "boolean") fail("if condition must be a boolean");
-    return evalArg(args[cond ? 1 : 2], read, payload);
-  }
-  if (expr.op === "eq") {
-    return Object.is(evalArg(args[0], read, payload), evalArg(args[1], read, payload));
-  }
-  if (expr.op === "concat") {
-    return args.map((arg) => stringify(evalArg(arg, read, payload))).join("");
-  }
-  if (expr.op === "trim") return stringify(evalArg(args[0], read, payload)).trim();
-  fail(`unknown expression op \`${expr.op}\``);
 }
 
 export class View {
@@ -357,7 +401,7 @@ export class View {
     };
     for (const [key, expr] of exprDocs) {
       try {
-        evalExpr(expr, read, undefined);
+        evalArg(expr, read, undefined);
       } catch (error) {
         fail(`${key}: ${error.message}`);
       }
@@ -366,7 +410,7 @@ export class View {
     for (const [key, expr] of exprDocs) {
       const signals = this.signals;
       this.exprs[key] = ctx.computed((cx) =>
-        evalExpr(
+        evalArg(
           expr,
           (sid) => {
             const source = signals[sid];
@@ -403,12 +447,13 @@ export class View {
 
   layoutJson() {
     const out = [];
-    const walk = (id) => {
+    const stack = [this.root];
+    while (stack.length > 0) {
+      const id = stack.pop();
       const node = this.nodes[id];
       out.push({ id, role: node.role, children: node.children, flow: node.flow });
-      for (const child of node.children) walk(child);
-    };
-    walk(this.root);
+      pushReversed(stack, node.children);
+    }
     return out;
   }
 
@@ -441,40 +486,28 @@ export class View {
     return evalArg(value, (id) => this.#read(id), this.payload);
   }
 
+  /** Run a validated effect tree. */
   #exec(effect, trace) {
-    if (!isObject(effect)) fail("effect must be an object");
-    const { op, args } = effect;
-    if (op === "set") {
-      if (!Array.isArray(args) || args.length !== 2 || typeof args[0] !== "string") {
-        fail("set takes a signal id and a value");
+    const stack = [effect];
+    while (stack.length > 0) {
+      const { op, args } = stack.pop();
+      if (op === "set") {
+        const source = this.signals[args[0]];
+        if (source === undefined) fail(`unknown signal \`${args[0]}\``);
+        const next = this.#eval(args[1]);
+        source.set(next);
+        trace.push({ op: "set", signal: args[0], value: next });
+      } else if (op === "send") {
+        if (!this.chart) fail("send requires a chart");
+        const record = { op: "send", event: args[0] };
+        if (args.length === 2) record.payload = this.#eval(args[1]);
+        this.chart.send(args[0], {});
+        trace.push(record);
+      } else if (op === "batch") {
+        pushReversed(stack, args);
+      } else {
+        fail(`unknown effect op \`${op}\``);
       }
-      const source = this.signals[args[0]];
-      if (source === undefined) fail(`unknown signal \`${args[0]}\``);
-      const next = this.#eval(args[1]);
-      source.set(next);
-      trace.push({ op: "set", signal: args[0], value: next });
-      return;
     }
-    if (op === "send") {
-      if (!this.chart) fail("send requires a chart");
-      if (
-        !Array.isArray(args) ||
-        (args.length !== 1 && args.length !== 2) ||
-        typeof args[0] !== "string"
-      ) {
-        fail("send takes an event name and an optional payload");
-      }
-      const record = { op: "send", event: args[0] };
-      if (args.length === 2) record.payload = this.#eval(args[1]);
-      this.chart.send(args[0], {});
-      trace.push(record);
-      return;
-    }
-    if (op === "batch") {
-      if (!Array.isArray(args) || args.length === 0) fail("batch takes one or more effects");
-      for (const nested of args) this.#exec(nested, trace);
-      return;
-    }
-    fail(`unknown effect op \`${op}\``);
   }
 }
