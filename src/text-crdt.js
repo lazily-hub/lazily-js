@@ -116,8 +116,7 @@ export class TextCrdt {
     }
     // Iterative pre-order DFS.
     const out = [];
-    const roots = children.get("<root>") ?? [];
-    const stack = [...roots].sort(OpId.desc); // highest pops first
+    const stack = (children.get("<root>") ?? []).slice().reverse(); // highest pops first
     while (stack.length > 0) {
       const id = stack.pop();
       const elem = this.#elems.get(id._key);

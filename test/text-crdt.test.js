@@ -404,3 +404,12 @@ test("conformance: textcrdt_delta_sync.json (#lztextsync)", () => {
     runTextCrdtScenario(scenario);
   }
 });
+
+test("text typed at the start goes before what is there", () => {
+  const crdt = TextCrdt.fromStr(1, "abc");
+  crdt.insert(0, "X");
+  assert.equal(crdt.text(), "Xabc");
+  const reversed = new TextCrdt(1);
+  for (const ch of "abc") reversed.insert(0, ch);
+  assert.equal(reversed.text(), "cba");
+});
