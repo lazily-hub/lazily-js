@@ -1314,7 +1314,7 @@ function createContext(opts = {}) {
             f,
             node: nodes[id],
             next: 0,
-            changed: (f & F_HAS_VALUE) === 0 || (f & F_FORCE_RECOMPUTE) !== 0,
+            changed: (f & F_HAS_VALUE) === 0,
             up: top,
           };
         } else if (top === null) {
@@ -1322,8 +1322,12 @@ function createContext(opts = {}) {
         }
         while (top.next >= (top.node.dependencies?.length ?? 0)) {
           id = top.id;
-          // Without a changed dependency, only clear the flags.
-          const changed = top.changed && recomputeSlotNow(id, top.node, top.f);
+          // forceRecompute is read here and not on the way down: a dependency
+          // that another one brought up to date has set it since. Without any
+          // change, only clear the flags.
+          const changed =
+            (top.changed || (flags[id] & F_FORCE_RECOMPUTE) !== 0) &&
+            recomputeSlotNow(id, top.node, top.f);
           flags[id] &= ~(F_DIRTY | F_FORCE_RECOMPUTE | F_IN_PROGRESS);
           top = top.up;
           if (top === null) {

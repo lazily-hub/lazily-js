@@ -532,3 +532,15 @@ test("kernel: source(v, policy) folds under the policy (Source subsumes MergeCel
   acc.set(0); // set is a plain replace, bypassing the policy
   assert.equal(acc.get(), 0);
 });
+
+test("a dependency brought up to date by another dependency still counts as changed", () => {
+  const ctx = new Context();
+  const source = ctx.source(0);
+  const parity = ctx.computed((c) => c.get(source) % 2);
+  // Reads `parity` and does not change with it.
+  const sum = ctx.computed((c) => (c.get(parity) + c.get(source)) % 2);
+  const both = ctx.computed((c) => [c.get(sum), c.get(parity)].join());
+  assert.equal(ctx.get(both), "0,0");
+  ctx.set(source, 3);
+  assert.equal(ctx.get(both), "0,1");
+});
