@@ -26,11 +26,11 @@
 
 import { performance } from "node:perf_hooks";
 import { Context } from "../src/reactive.js";
-import { blackBox } from "./harness.mjs";
+import { blackBox, expectEqual, SMOKE } from "./harness.mjs";
 
 export function scaleN() {
   const raw = Number(process.env.LAZILY_SCALE_N);
-  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : 1_000_000;
+  return Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : SMOKE ? 1_000 : 1_000_000;
 }
 
 export function scaleViewport(n) {
@@ -40,8 +40,9 @@ export function scaleViewport(n) {
 }
 
 // Construct N input cells + N formula slots (formulas lazy, not yet computed).
-// formula[i] = input[i] + input[i - 1]; each read goes through ctx.getCell so
-// the running slot is auto-tracked as a dependent (dynamic edge discovery).
+// formula[i] = input[i] + input[i - 1]; each read goes through the compute view
+// `cx`, which registers the running slot as a dependent (dynamic edge discovery).
+// A read through the outer `ctx` registers nothing.
 export function buildScaleGraph(n) {
   const ctx = new Context();
   const inputs = new Array(n);
@@ -50,7 +51,7 @@ export function buildScaleGraph(n) {
   for (let i = 0; i < n; i++) {
     const a = inputs[i];
     const b = i > 0 ? inputs[i - 1] : inputs[0];
-    formulas[i] = ctx.computed(() => (ctx.getCell(a) + ctx.getCell(b)) >>> 0);
+    formulas[i] = ctx.computed((cx) => (cx.get(a) + cx.get(b)) >>> 0);
   }
   return { ctx, inputs, formulas };
 }
@@ -83,7 +84,7 @@ function benchColdFullRecalc(n) {
   const start = performance.now();
   const sink = readAllFormulas(g);
   const elapsed = (performance.now() - start) / 1000;
-  blackBox(sink);
+  expectEqual(sink, ((n - 1) * (n - 1)) >>> 0, "cold_full_recalc sum");
   return {
     name: "cold_full_recalc",
     n,
@@ -94,7 +95,7 @@ function benchColdFullRecalc(n) {
   };
 }
 
-function benchViewportRecalc(n, samples = 1_000) {
+function benchViewportRecalc(n, samples = SMOKE ? 2 : 1_000) {
   const vp = scaleViewport(n);
   const g = buildScaleGraph(n);
   readAllFormulas(g); // warm the whole sheet once
@@ -112,6 +113,12 @@ function benchViewportRecalc(n, samples = 1_000) {
   }
   const elapsed = performance.now() - start; // ms total
   blackBox(acc); // defeat dead-code elimination of the viewport reads
+  // Both formulas that read the edited input saw the last edit.
+  const neighbour = mid > 0 ? mid - 1 : samples;
+  expectEqual(ctx.get(formulas[mid]), samples + neighbour, "viewport_recalc edited formula");
+  if (mid + 1 < n) {
+    expectEqual(ctx.get(formulas[mid + 1]), mid + 1 + samples, "viewport_recalc next formula");
+  }
   const perOpUs = (elapsed / samples) * 1000;
   return {
     name: "viewport_recalc",
@@ -131,7 +138,7 @@ function benchFullRecalcInvalidateAll(n) {
   for (let j = 0; j < inputs.length; j++) ctx.setCell(inputs[j], j + 1); // touch every input
   const sink = readAllFormulas(g);
   const elapsed = (performance.now() - start) / 1000;
-  blackBox(sink);
+  expectEqual(sink, (n * n + 1) >>> 0, "full_recalc_invalidate_all sum");
   return {
     name: "full_recalc_invalidate_all",
     n,
@@ -159,7 +166,7 @@ function main() {
   const n = scaleN();
   const results = runScaleBenchmarks(n);
   if (process.env.BENCH_FORMAT === "json") {
-    console.log(JSON.stringify({ n, nodes: 2 * n, results }, null, 2));
+    console.log(JSON.stringify({ smoke: SMOKE, n, nodes: 2 * n, results }, null, 2));
     return;
   }
   console.log(

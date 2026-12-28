@@ -17,8 +17,9 @@
 // the lazily-rs `examples/pubsub_load.rs` protocol: never allocate a rung you
 // have not first shown you can afford.
 //
-// MANUAL / ON-DEMAND — not part of `make check`. Wide rungs take minutes and
-// need a raised V8 heap.
+// MANUAL / ON-DEMAND. Wide rungs take minutes and need a raised V8 heap.
+// `make check` runs only the short mode (`BENCH_SMOKE=1`): the rungs up to
+// width 256, without the timing assertions.
 //
 //   node --expose-gc --max-old-space-size=8192  bench/edge-index-load.mjs
 //   node --expose-gc --max-old-space-size=16384 bench/edge-index-load.mjs --max-width=10000000
@@ -30,6 +31,7 @@
 import { performance } from "node:perf_hooks";
 import { getHeapStatistics } from "node:v8";
 import { Context } from "../src/reactive.js";
+import { SMOKE } from "./harness.mjs";
 
 // The ladder. The cluster at 128/159/160/161/192 straddles the promote
 // threshold (EDGE_INDEX_PROMOTE = 160): 159 is the last scan-only width, 160
@@ -43,7 +45,7 @@ const LADDER = [
 const MEMORY_FLOOR_MB = 512; // refuse a rung projected to leave less than this
 
 function parseArgs(argv) {
-  const opts = { json: false, maxWidth: 1048576 };
+  const opts = { json: false, maxWidth: SMOKE ? 256 : 1048576 };
   for (const a of argv.slice(2)) {
     if (a === "--json") opts.json = true;
     else if (a.startsWith("--max-width=")) opts.maxWidth = Number(a.slice(12));
@@ -89,7 +91,7 @@ function measureRung(width) {
 
   const tBuild0 = performance.now();
   for (let i = 0; i < width; i++) {
-    subs[i] = ctx.memo(() => ctx.getCell(source) + 1);
+    subs[i] = ctx.computed((cx) => cx.get(source) + 1);
   }
   // Force the first read: this is the edge-registration pass.
   for (let i = 0; i < width; i++) {
@@ -131,7 +133,7 @@ function measureRung(width) {
 // Wide rungs are measured once — they take seconds and cost gigabytes, and
 // their per-subscriber cost is large enough to swamp timer noise anyway.
 function measureRungMedian(width) {
-  const reps = width <= 65536 ? 7 : 1;
+  const reps = width <= 65536 && !SMOKE ? 7 : 1;
   const samples = [];
   for (let i = 0; i < reps; i++) samples.push(measureRung(width));
   const pick = (key) => {
@@ -152,7 +154,7 @@ function measureRungMedian(width) {
 // narrow rungs are not measuring the interpreter. Uses a width above the
 // promote threshold so BOTH the scan path and the indexed path are warm.
 function warmup() {
-  for (let i = 0; i < 200; i++) {
+  for (let i = 0; i < (SMOKE ? 1 : 200); i++) {
     measureRung(256);
   }
 }
@@ -199,7 +201,7 @@ function main() {
     try {
       r = measureRungMedian(width);
     } catch (err) {
-      refusals.push({ width, reason: `aborted: ${err.message}` });
+      refusals.push({ width, reason: `aborted: ${err.message}`, aborted: true });
       break;
     }
     results.push(r);
@@ -217,7 +219,7 @@ function main() {
   const report = assertLadder(results, refusals);
 
   if (opts.json) {
-    console.log(JSON.stringify({ results, refusals, report }, null, 2));
+    console.log(JSON.stringify({ smoke: SMOKE, results, refusals, report }, null, 2));
   } else {
     console.log("");
     for (const ref of refusals) {
@@ -275,10 +277,10 @@ function assertLadder(results, refusals) {
   }
 
   // 3. every survivor observed the final publish (measureRung throws otherwise,
-  //    so reaching here with a full result set is the pass).
+  //    which stops the ladder with an `aborted` rung).
   check(
     "every survivor observed the final publish",
-    results.every((r) => r.observed === r.width),
+    results.length > 0 && !refusals.some((r) => r.aborted),
     `${results.length} rungs verified`,
   );
 
@@ -298,7 +300,7 @@ function assertLadder(results, refusals) {
   //    materially more per subscriber than width 159 (last scan-only width).
   const below = at(159);
   const above = at(161);
-  if (below && above) {
+  if (below && above && !SMOKE) {
     const ratio = above.notifyNsPerSub / below.notifyNsPerSub;
     check(
       "no demotion thrash at the promote boundary (notify 161 vs 159)",

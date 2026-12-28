@@ -8,7 +8,7 @@
 //
 // Run: `node bench/crdt.bench.mjs`
 
-import { bench, blackBox, run } from "./harness.mjs";
+import { bench, blackBox, expectEqual, run } from "./harness.mjs";
 import { TextCrdt } from "../src/text-crdt.js";
 import { SeqCrdt } from "../src/seq-crdt.js";
 
@@ -26,6 +26,7 @@ for (const size of INSERT_STR_SIZES) {
       crdt.insertStr(0, payload);
       blackBox(crdt.len());
     },
+    { check: (_, crdt) => expectEqual(crdt.text(), payload, "text") },
   );
 }
 
@@ -47,8 +48,9 @@ for (const size of INSERT_STR_SIZES) {
       for (let i = 0; i < REPEATED_READ_ITERS; i++) {
         last = crdt.text();
       }
-      blackBox(last);
+      return blackBox(last);
     },
+    { check: (last) => expectEqual(last, payload, "text") },
   );
 }
 
@@ -68,6 +70,7 @@ for (const size of INSERT_STR_SIZES) {
     ({ a, b }) => {
       blackBox(a.merge(b));
     },
+    { check: (_, { a }) => expectEqual(a.len(), 2 * size, "merged length") },
   );
 }
 
@@ -86,6 +89,7 @@ for (const size of INSERT_STR_SIZES) {
       const delta = a.deltaSince({});
       blackBox(b.applyDelta(delta));
     },
+    { check: (_, { a, b }) => expectEqual(b.text(), a.text(), "synced text") },
   );
 }
 
@@ -101,6 +105,7 @@ for (const size of INSERT_STR_SIZES) {
       }
       blackBox(crdt.entryCount());
     },
+    { check: (_, crdt) => expectEqual(crdt.order().length, size, "entries") },
   );
 }
 
@@ -121,6 +126,7 @@ for (const size of INSERT_STR_SIZES) {
     ({ a, b }) => {
       blackBox(a.merge(b, Date.now() * 1000));
     },
+    { check: (_, { a }) => expectEqual(a.order().length, 2 * size, "merged entries") },
   );
 }
 

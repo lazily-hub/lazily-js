@@ -25,10 +25,14 @@ export function doNotOptimize(value) {
   return blackBox(value);
 }
 
-const TARGET_SAMPLE_MS = 5; // ~criterion measurement_time per sample
-const MIN_SAMPLES = 20;
-const MAX_SAMPLES = 100;
-const WARMUP_ITERS = 64;
+// Short mode: run every case a few times to prove that it still runs. The
+// timings it prints mean nothing. `test/bench-smoke.test.js` uses it.
+export const SMOKE = process.env.BENCH_SMOKE === "1";
+
+const TARGET_SAMPLE_MS = SMOKE ? 0 : 5; // ~criterion measurement_time per sample
+const MIN_SAMPLES = SMOKE ? 2 : 20;
+const MAX_SAMPLES = SMOKE ? 2 : 100;
+const WARMUP_ITERS = SMOKE ? 1 : 64;
 const NS_PER_MS = 1e6;
 const MIN_RUN_MS = 500;
 
@@ -101,32 +105,57 @@ function measureBatched(setup, routine, { minMs = MIN_RUN_MS, minSamples = MIN_S
   return summarize(samples);
 }
 
+// Compare what a routine did with what it must do. A benchmark over a graph with
+// no edges is fast and measures nothing, and only its result shows that.
+export function expectEqual(actual, expected, label) {
+  if (!Object.is(actual, expected)) {
+    throw new Error(`${label}: got ${actual}, expected ${expected}`);
+  }
+}
+
 const registry = [];
 
+function register(entry) {
+  if (typeof entry.opts?.check !== "function") {
+    throw new Error(`${entry.group} / ${entry.case}: a benchmark needs a { check } function`);
+  }
+  registry.push(entry);
+}
+
+// Every case has a `check`, called with the result of one run before anything is
+// timed: `check(result)`, or `check(result, state)` for a batched case. It throws
+// when the routine did not do its work.
+//
 // Idempotent routine: the function is called many times per sample, so it must
 // be safe to repeat (each call performs the same amount of real work).
-export function bench(group, caseLabel, fn, opts = {}) {
-  registry.push({ group, case: caseLabel, kind: "fn", fn, opts });
+export function bench(group, caseLabel, fn, opts) {
+  register({ group, case: caseLabel, kind: "fn", fn, opts });
 }
 
 // Non-idempotent routine: setup() runs before every single measured call and is
 // excluded from timing; routine(ctx) runs once per sample. Use this whenever the
 // operation mutates graph state that a second call would skip (e.g. the `==`
 // guard on setCell, or a cold first read that caches on first access).
-bench.batched = function batched(group, caseLabel, setup, routine, opts = {}) {
-  registry.push({ group, case: caseLabel, kind: "batched", setup, routine, opts });
+bench.batched = function batched(group, caseLabel, setup, routine, opts) {
+  register({ group, case: caseLabel, kind: "batched", setup, routine, opts });
 };
 
 export async function run({ print = true, format = "markdown" } = {}) {
   const results = [];
   for (const entry of registry) {
     let stats;
+    if (entry.kind === "fn") {
+      entry.opts.check(entry.fn());
+    } else {
+      const state = entry.setup();
+      entry.opts.check(entry.routine(state), state);
+    }
     if (entry.kind === "fn") stats = measure(entry.fn, entry.opts);
     else stats = measureBatched(entry.setup, entry.routine, entry.opts);
     results.push({ group: entry.group, case: entry.case, ...stats });
   }
   if (print) {
-    if (format === "json") console.log(JSON.stringify({ results }, null, 2));
+    if (format === "json") console.log(JSON.stringify({ smoke: SMOKE, results }, null, 2));
     else printMarkdown(results);
   }
   return results;

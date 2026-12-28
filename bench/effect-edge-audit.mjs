@@ -29,8 +29,8 @@
 // the fix forced back to its naive form behind a declared flag (--arm=...).
 // The naive/fixed ratio is the detection margin: it is what proves the harness
 // can see the defect it reports absent. Naive arms are produced by rewriting
-// `src/reactive.js` (see `naiveSource`) into a temp module, so both arms run in
-// one process and can be interleaved.
+// `src/reactive.js` (see `naiveSource`) in a temp copy of `src/`, so both arms
+// run in one process and can be interleaved.
 //
 // MEASUREMENT HYGIENE. Other work may be running on the box. Trust ratios, not
 // absolute ns: arms are interleaved rung-by-rung so both see the same load, and
@@ -40,23 +40,26 @@
 //   node --expose-gc --max-old-space-size=8192 bench/effect-edge-audit.mjs
 //   node --expose-gc --max-old-space-size=8192 bench/effect-edge-audit.mjs --json
 //
-// MANUAL / ON-DEMAND — not part of `make check`.
+// MANUAL / ON-DEMAND. `make check` runs only the short mode (`BENCH_SMOKE=1`):
+// all arms on a small ladder, once. That is what keeps the rewrites below in
+// step with `src/reactive.js`.
 
 import { performance } from "node:perf_hooks";
-import { readFileSync, writeFileSync, mkdtempSync } from "node:fs";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname } from "node:path";
+import { SMOKE } from "./harness.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SRC = join(HERE, "..", "src", "reactive.js");
 
 // Total effects held constant across the ladder — every rung does the same work.
-const TOTAL_EFFECTS = 65536;
-const LADDER = [1, 4, 64, 256, 1024, 4096, 16384, 65536];
-const REPS = 5;
-const WARMUP = 2;
+const TOTAL_EFFECTS = SMOKE ? 1024 : 65536;
+const LADDER = SMOKE ? [1, 64, 1024] : [1, 4, 64, 256, 1024, 4096, 16384, 65536];
+const REPS = SMOKE ? 1 : 5;
+const WARMUP = SMOKE ? 0 : 2;
 
 // ---------------------------------------------------------------------------
 // Naive arms: declared source rewrites of the fixes under audit.
@@ -74,38 +77,36 @@ const REMOVE_NAIVE = `function edgeRemoveIndexed(edges, id, ownerId, index) {
 // located the id in the pending queue and spliced it out. This is the form the
 // fix removed, so this arm is the literal before/after comparison.
 const SPLICE_FIXED = `    scheduledEffects.delete(id);
-    if (kinds[id] !== KIND_EFFECT) {`;
+    const node = nodes[id];`;
 const SPLICE_NAIVE = `    const idx = pendingEffects.indexOf(id, pendingHead); /* --arm=naive-splice */
     if (idx !== -1) {
       pendingEffects.splice(idx, 1);
     }
     scheduledEffects.delete(id);
-    if (kinds[id] !== KIND_EFFECT) {`;
+    const node = nodes[id];`;
 
 // Defect B, kt shape, arm `naive-nevershrink`: scan the whole pending array
 // from 0 rather than from pendingHead, and never reset it after a drain — a
 // logically-empty queue whose backing store still holds every id ever
 // scheduled, scanned in full for an id that cannot be there. JS does not have
-// this shape (Array.prototype.indexOf bounds on length, and the drain resets
-// the array), so this arm exists to show what it would cost if it did.
-const PENDING_FIXED = `    scheduledEffects.delete(id);
-    if (kinds[id] !== KIND_EFFECT) {`;
+// this shape (Array.prototype.indexOf bounds on length, and the drain drops
+// the consumed part of the array), so this arm exists to show what it would cost if it did.
+//
+// The scan can meet a consumed entry of a recycled id. Taking that one out
+// moves the live window down by one, so `pendingHead` follows; otherwise the
+// next effect is skipped and the arm measures a broken graph rather than a slow
+// one. Run-count parity across arms is asserted below.
+const PENDING_FIXED = SPLICE_FIXED;
 const PENDING_NAIVE = `    const idx = pendingEffects.indexOf(id); /* --arm=naive-nevershrink */
     if (idx !== -1) {
       pendingEffects.splice(idx, 1);
+      if (idx < pendingHead) pendingHead--;
     }
     scheduledEffects.delete(id);
-    if (kinds[id] !== KIND_EFFECT) {`;
-const DRAIN_FIXED = `          pendingEffects = [];
-          pendingHead = 0;
-          return;`;
-// `pendingHead--` undoes the increment that consumed the empty slot, leaving
-// head == length. Without it the next push lands *behind* the head and is never
-// read — the arm would silently stop running effects and its "margin" would be
-// measuring a broken graph rather than a slow one. Run-count parity across arms
-// is asserted below.
-const DRAIN_NAIVE = `          pendingHead--;
-          return; /* --arm=naive-nevershrink: never shrink */`;
+    const node = nodes[id];`;
+const DRAIN_FIXED = `      pendingEffects = pendingEffects.slice(pendingHead);
+      pendingHead = 0;`;
+const DRAIN_NAIVE = `      /* --arm=naive-nevershrink: never shrink */`;
 
 function applyOnce(src, from, to, label) {
   const i = src.indexOf(from);
@@ -131,10 +132,15 @@ function naiveSource(arm) {
 }
 
 const TMP = mkdtempSync(join(tmpdir(), "lz-effect-audit-"));
+process.on("exit", () => rmSync(TMP, { recursive: true, force: true }));
+writeFileSync(join(TMP, "package.json"), '{ "type": "module" }');
 
 async function loadArm(arm) {
   if (arm === "fixed") return import(pathToFileURL(SRC).href);
-  const path = join(TMP, `reactive-${arm}.js`);
+  // A copy of the whole directory, because `reactive.js` imports its siblings.
+  const dir = join(TMP, arm);
+  cpSync(dirname(SRC), dir, { recursive: true });
+  const path = join(dir, "reactive.js");
   writeFileSync(path, naiveSource(arm));
   return import(pathToFileURL(path).href);
 }
@@ -175,9 +181,9 @@ function runRung(Context, width) {
   for (let g = 0; g < groups; g++) {
     const src = sources[g];
     for (let i = 0; i < width; i++) {
-      handles[k++] = ctx.effect(() => {
+      handles[k++] = ctx.effect((cx) => {
         runs++;
-        sink += ctx.getCell(src);
+        sink += cx.get(src);
       });
     }
   }
@@ -189,7 +195,11 @@ function runRung(Context, width) {
   for (let i = 0; i < TOTAL_EFFECTS; i++) ctx.disposeEffect(handles[i]);
   const t3 = performance.now();
 
-  if (sink === -1) throw new Error("unreachable");
+  // One run at creation and one for the publish. Fewer means that the effects do
+  // not depend on their source, and every column measures nothing.
+  if (runs !== 2 * TOTAL_EFFECTS || sink < TOTAL_EFFECTS) {
+    throw new Error(`width ${width}: ${runs} effect runs, expected ${2 * TOTAL_EFFECTS}`);
+  }
   return { build: t1 - t0, notify: t2 - t1, teardown: t3 - t2, runs };
 }
 
@@ -208,6 +218,30 @@ function runRung(Context, width) {
 // so the disposer is registered LAST in order to run FIRST. Register it first
 // and the victims have already drained by the time it runs, indexOf finds
 // nothing, and the defect is invisible again.
+// `verifyCascadeSaturated` and the timed `runCascade` both use this graph, so
+// what is verified is what is timed.
+function buildCascade(ctx, width, onRun) {
+  const src = ctx.cell(0);
+  const victims = [];
+  for (let i = 0; i < width - 1; i++) {
+    victims.push(
+      ctx.effect((cx) => {
+        onRun();
+        cx.get(src);
+      }),
+    );
+  }
+  let armed = false;
+  ctx.effect((cx) => {
+    onRun();
+    cx.get(src);
+    if (!armed) return;
+    for (let i = 0; i < victims.length; i++) ctx.disposeEffect(victims[i]);
+  });
+  armed = true;
+  return { src, victims };
+}
+
 // SATURATION IS ASSERTED, NOT ASSUMED. Building this arm carefully is not
 // enough: three sibling audits (dart, zig, and the first draft of this one) all
 // had a saturated arm that was silently inert, and an inert arm reports a flat
@@ -218,17 +252,8 @@ function runRung(Context, width) {
 function verifyCascadeSaturated(Context, width) {
   if (width < 2) return; // no cohort to queue behind the disposer
   const ctx = new Context({ instrument: true });
-  const src = ctx.cell(0);
-  const victims = [];
-  for (let i = 0; i < width - 1; i++) victims.push(ctx.effect(() => ctx.getCell(src)));
-  let armed = false;
+  const { src, victims } = buildCascade(ctx, width, () => {});
   let ranWhilePending = 0;
-  ctx.effect(() => {
-    ctx.getCell(src);
-    if (!armed) return;
-    for (let i = 0; i < victims.length; i++) ctx.disposeEffect(victims[i]);
-  });
-  armed = true;
   for (const v of victims) {
     const before = ctx.isEffectActive(v);
     if (before) ranWhilePending++;
@@ -262,27 +287,8 @@ function runCascade(Context, width) {
   const ctx = new Context();
   const srcs = [];
   let runs = 0;
-  for (let g = 0; g < groups; g++) {
-    const src = ctx.cell(0);
-    srcs.push(src);
-    const victims = [];
-    for (let i = 0; i < width - 1; i++) {
-      victims.push(
-        ctx.effect(() => {
-          runs++;
-          ctx.getCell(src);
-        }),
-      );
-    }
-    let armed = false;
-    ctx.effect(() => {
-      runs++;
-      ctx.getCell(src);
-      if (!armed) return;
-      for (let i = 0; i < victims.length; i++) ctx.disposeEffect(victims[i]);
-    });
-    armed = true;
-  }
+  const onRun = () => runs++;
+  for (let g = 0; g < groups; g++) srcs.push(buildCascade(ctx, width, onRun).src);
   const t0 = performance.now();
   for (let g = 0; g < groups; g++) ctx.setCell(srcs[g], g + 1);
   const t1 = performance.now();
@@ -308,7 +314,9 @@ async function main() {
 
   // Prove every arm's cascade column is live before measuring anything.
   for (const a of arms) for (const width of LADDER) verifyCascadeSaturated(mods[a].Context, width);
-  console.log(`cascade saturation verified for ${arms.length} arms across ${LADDER.length} rungs`);
+  console.error(
+    `cascade saturation verified for ${arms.length} arms across ${LADDER.length} rungs`,
+  );
 
   // Warm the JIT: full ladder passes, results discarded. Every arm is a
   // separate module instance, so each needs its own warm-up.
@@ -370,7 +378,9 @@ async function main() {
   }
 
   if (json) {
-    console.log(JSON.stringify({ total: TOTAL_EFFECTS, ladder: LADDER, results }, null, 2));
+    console.log(
+      JSON.stringify({ smoke: SMOKE, total: TOTAL_EFFECTS, ladder: LADDER, results }, null, 2),
+    );
     return;
   }
 

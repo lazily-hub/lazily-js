@@ -8,7 +8,7 @@
 // Usage:
 //   node scripts/run-benchmarks.mjs           # run benches + refresh BENCHMARKS.md
 //   node scripts/run-benchmarks.mjs --no-run  # render only from last captured JSON
-//   node scripts/run-benchmarks.mjs --check   # exit 1 if BENCHMARKS.md is stale
+//   node scripts/run-benchmarks.mjs --check   # exit 1 if BENCHMARKS.md is stale (short run)
 
 import { execFileSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
@@ -73,13 +73,13 @@ function sortByGroupThenCase(results) {
   return results;
 }
 
-function runBenches() {
+function runBenches({ smoke = false } = {}) {
   const all = [];
   for (const file of BENCH_FILES) {
     const out = execFileSync(process.execPath, [path.join(ROOT, file)], {
       cwd: ROOT,
       maxBuffer: 1 << 30,
-      env: { ...process.env, BENCH_FORMAT: "json" },
+      env: { ...process.env, BENCH_FORMAT: "json", BENCH_SMOKE: smoke ? "1" : "" },
       encoding: "utf8",
     });
     const { results } = JSON.parse(out);
@@ -157,7 +157,8 @@ function main() {
     // Timing numbers are non-deterministic, so the gate checks the SET of
     // group/case rows instead: BENCHMARKS.md must list exactly the rows the
     // bench suite produces (catches a new case that wasn't refreshed into the doc).
-    const fresh = runBenches().map((r) => `${r.group}|${r.case}`);
+    // For the same reason the short run is enough.
+    const fresh = runBenches({ smoke: true }).map((r) => `${r.group}|${r.case}`);
     const current = currentRowKeys();
     if (current === null) {
       console.error("BENCHMARKS.md missing benchmark-results markers.");

@@ -89,6 +89,11 @@ node scripts/run-benchmarks.mjs --check # CI gate: exit 1 if stale
 make bench                   # via the Makefile
 ```
 
+`make check` and CI run every file in `bench/` in its short mode
+(`BENCH_SMOKE=1`, from `test/bench-smoke.test.js`): all cases with few samples
+and small sizes, and the row check above. It proves that the benchmarks still
+run; its timings mean nothing.
+
 ### Harness
 
 `bench/harness.mjs` is a zero-dependency criterion-style harness
@@ -102,6 +107,10 @@ make bench                   # via the Makefile
   measured call, setup excluded from timing. Use when the operation mutates graph
   state a second call would skip — e.g. the `==` guard on `set`, or a cold
   first read that caches on first access.
+
+Both take a required `{ check }` option, called with the result of one run before
+anything is timed. It throws when the routine did not do its work, for example
+when a write reaches no dependent.
 
 ### Regression workflow
 

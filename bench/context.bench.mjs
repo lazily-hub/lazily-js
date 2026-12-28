@@ -9,8 +9,26 @@
 // lazily-rs, using the same widths/depths so numbers are cross-language
 // comparable. Constants mirror `benches/context.rs` exactly.
 
-import { bench, blackBox, run } from "./harness.mjs";
+import { bench, blackBox, expectEqual, run } from "./harness.mjs";
 import { Context, defaultEqual } from "../src/reactive.js";
+
+// A compute or effect function reads through the view it receives (`cx`). A read
+// through the outer `ctx` registers no dependency, so nothing would be invalidated.
+const expectValue = (value) => (result) => expectEqual(result, value, "result");
+
+// The result is right, and the slot follows a write to its source. The source
+// gets its first value back before anything is timed.
+function expectTracked(ctx, source, slot, value) {
+  return (result) => {
+    expectEqual(result, value, "result");
+    const first = ctx.get(source);
+    ctx.setCell(source, first + 1);
+    const followed = ctx.get(slot) !== value;
+    ctx.setCell(source, first);
+    expectEqual(followed, true, "the slot follows its source");
+    expectEqual(ctx.get(slot), value, "result after the write is undone");
+  };
+}
 
 const FAN_OUT_WIDTHS = [32, 256];
 const MEMO_CHAIN_DEPTH = 32;
@@ -24,7 +42,7 @@ function setupFanOut(width) {
   const root = ctx.cell(0);
   const slots = [];
   for (let offset = 0; offset < width; offset++) {
-    slots.push(ctx.computed(() => (ctx.getCell(root) + offset) >>> 0));
+    slots.push(ctx.computed((cx) => (cx.get(root) + offset) >>> 0));
   }
   for (const slot of slots) blackBox(ctx.get(slot));
   return { ctx, root, slots };
@@ -33,10 +51,10 @@ function setupFanOut(width) {
 function setupMemoChain(depth) {
   const ctx = new Context();
   const root = ctx.cell(0);
-  let tail = ctx.memo(() => ctx.getCell(root) % 2);
+  let tail = ctx.computed((cx) => cx.get(root) % 2);
   for (let i = 0; i < depth; i++) {
     const previous = tail;
-    tail = ctx.computed(() => (ctx.get(previous) + 1) >>> 0);
+    tail = ctx.computed((cx) => (cx.get(previous) + 1) >>> 0);
   }
   blackBox(ctx.get(tail));
   return { ctx, root, tail };
@@ -48,9 +66,9 @@ function setupBatchStorm(cellsLen) {
   for (let idx = 0; idx < cellsLen; idx++) cells.push(ctx.cell(idx));
   let sink = 0;
   const effectCells = cells.slice();
-  ctx.effect(() => {
+  ctx.effect((cx) => {
     let total = 0;
-    for (const cell of effectCells) total = (total + ctx.getCell(cell)) >>> 0;
+    for (const cell of effectCells) total = (total + cx.get(cell)) >>> 0;
     sink = total;
   });
   return { ctx, cells, getSink: () => sink };
@@ -62,9 +80,11 @@ function setupBatchStorm(cellsLen) {
 {
   const ctx = new Context();
   const root = ctx.cell(21);
-  const doubled = ctx.computed(() => ctx.getCell(root) * 2);
+  const doubled = ctx.computed((cx) => cx.get(root) * 2);
   blackBox(ctx.get(doubled)); // prime the cache
-  bench("cached_reads", "context", () => blackBox(ctx.get(blackBox(doubled))));
+  bench("cached_reads", "context", () => blackBox(ctx.get(blackBox(doubled))), {
+    check: expectTracked(ctx, root, doubled, 42),
+  });
 }
 
 // --- cold_first_get: first (uncached) read of a freshly built slot ---------
@@ -75,10 +95,11 @@ bench.batched(
   () => {
     const ctx = new Context();
     const root = ctx.cell(21);
-    const doubled = ctx.computed(() => ctx.getCell(root) * 2);
-    return { ctx, doubled };
+    const doubled = ctx.computed((cx) => cx.get(root) * 2);
+    return { ctx, root, doubled };
   },
   ({ ctx, doubled }) => blackBox(ctx.get(blackBox(doubled))),
+  { check: (result, { ctx, root, doubled }) => expectTracked(ctx, root, doubled, 42)(result) },
 );
 
 // --- dependency_fan_out: one root cell invalidates N dependents ------------
@@ -92,8 +113,9 @@ for (const width of FAN_OUT_WIDTHS) {
       ctx.setCell(root, blackBox(1));
       let total = 0;
       for (const slot of slots) total = (total + ctx.get(slot)) >>> 0;
-      blackBox(total);
+      return blackBox(total);
     },
+    { check: expectValue(width + (width * (width - 1)) / 2) },
   );
 }
 
@@ -107,7 +129,11 @@ bench.batched(
   () => setupFanOut(SET_CELL_INVALIDATION_FAN_OUT),
   ({ ctx, root, slots }) => {
     ctx.setCell(root, blackBox(1));
-    blackBox(slots.length);
+    return blackBox(slots.length);
+  },
+  {
+    check: (_, { ctx, slots }) =>
+      slots.forEach((slot, offset) => expectEqual(ctx.get(slot), 1 + offset, `slot ${offset}`)),
   },
 );
 
@@ -121,7 +147,14 @@ bench.batched(
   () => setupMemoChain(MEMO_CHAIN_DEPTH),
   ({ ctx, root, tail }) => {
     ctx.setCell(root, blackBox(2));
-    blackBox(ctx.get(blackBox(tail)));
+    return blackBox(ctx.get(blackBox(tail)));
+  },
+  {
+    check: (result, { ctx, root, tail }) => {
+      expectEqual(result, MEMO_CHAIN_DEPTH, "tail after an equal head");
+      ctx.setCell(root, 3);
+      expectEqual(ctx.get(tail), MEMO_CHAIN_DEPTH + 1, "tail after a changed head");
+    },
   },
 );
 
@@ -132,15 +165,20 @@ bench.batched(
   const ctx = new Context();
   const root = ctx.cell(0);
   let seen = 0;
-  ctx.effect(() => {
-    seen = (seen + ctx.getCell(root)) >>> 0;
+  ctx.effect((cx) => {
+    seen = (seen + cx.get(root)) >>> 0;
   });
   let next = 0;
-  bench("effect_flushing", "context", () => {
-    next = (next + 1) >>> 0;
-    ctx.setCell(root, blackBox(next));
-    blackBox(seen);
-  });
+  bench(
+    "effect_flushing",
+    "context",
+    () => {
+      next = (next + 1) >>> 0;
+      ctx.setCell(root, blackBox(next));
+      return blackBox(seen);
+    },
+    { check: expectValue(1) },
+  );
 }
 
 // --- batch_storms: coalesced batched writes to many cells -----------------
@@ -148,15 +186,25 @@ bench.batched(
 {
   const { ctx, cells, getSink } = setupBatchStorm(BATCH_STORM_CELLS);
   let base = BATCH_STORM_CELLS;
-  bench("batch_storms", `context / ${BATCH_STORM_CELLS}`, () => {
-    base = (base + BATCH_STORM_CELLS) >>> 0;
-    ctx.batch(() => {
-      for (let i = 0; i < cells.length; i++) {
-        ctx.setCell(cells[i], blackBox((base + i) >>> 0));
-      }
-    });
-    blackBox(getSink());
-  });
+  bench(
+    "batch_storms",
+    `context / ${BATCH_STORM_CELLS}`,
+    () => {
+      base = (base + BATCH_STORM_CELLS) >>> 0;
+      ctx.batch(() => {
+        for (let i = 0; i < cells.length; i++) {
+          ctx.setCell(cells[i], blackBox((base + i) >>> 0));
+        }
+      });
+      return blackBox(getSink());
+    },
+    {
+      check: (sink) => {
+        const n = BATCH_STORM_CELLS;
+        expectEqual(sink, n * base + (n * (n - 1)) / 2, "sum that the effect saw");
+      },
+    },
+  );
 }
 
 // --- typed_cache_reads: direct slot/cell reads ----------------------------
@@ -164,14 +212,18 @@ bench.batched(
 {
   const ctx = new Context();
   const cell = ctx.cell(42);
-  const slot = ctx.computed(() => ctx.getCell(cell));
+  const slot = ctx.computed((cx) => cx.get(cell));
   blackBox(ctx.get(slot)); // prime
-  bench("typed_cache_reads", "context_slot", () => blackBox(ctx.get(blackBox(slot))));
+  bench("typed_cache_reads", "context_slot", () => blackBox(ctx.get(blackBox(slot))), {
+    check: expectTracked(ctx, cell, slot, 42),
+  });
 }
 {
   const ctx = new Context();
   const cell = ctx.cell(99);
-  bench("typed_cache_reads", "context_cell", () => blackBox(ctx.getCell(blackBox(cell))));
+  bench("typed_cache_reads", "context_cell", () => blackBox(ctx.getCell(blackBox(cell))), {
+    check: expectValue(99),
+  });
 }
 
 // --- default_equal: structural object comparison (#lzjsshalloweq) -----------
@@ -180,12 +232,14 @@ bench.batched(
 {
   const a = { id: 42, name: "alice", tags: ["x", "y", "z"], n: 7, active: true };
   const b = { id: 42, name: "alice", tags: ["x", "y", "z"], n: 7, active: true };
-  bench("default_equal", "object", () => blackBox(defaultEqual(a, b)));
+  bench("default_equal", "object", () => blackBox(defaultEqual(a, b)), {
+    check: expectValue(true),
+  });
 }
 {
   const a = [1, 2, 3, 4, 5, 6, 7, 8];
   const b = [1, 2, 3, 4, 5, 6, 7, 8];
-  bench("default_equal", "array", () => blackBox(defaultEqual(a, b)));
+  bench("default_equal", "array", () => blackBox(defaultEqual(a, b)), { check: expectValue(true) });
 }
 
 // --- node_allocation: node creation at scale (#lzjslazyedges) ---------------
@@ -199,11 +253,14 @@ bench.batched(
   `scale / ${ALLOC_NODES}`,
   () => ({ ctx: new Context() }),
   ({ ctx }) => {
+    let last;
     for (let i = 0; i < ALLOC_NODES; i++) {
-      ctx.cell(i);
+      last = ctx.cell(i);
     }
     blackBox(ctx);
+    return last;
   },
+  { check: (last, { ctx }) => expectEqual(ctx.get(last), ALLOC_NODES - 1, "last cell") },
 );
 
 await run({
