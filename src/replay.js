@@ -236,9 +236,15 @@ function undefinedEncoding(value, path) {
   );
 }
 
-function encodeValue(value, path, seen) {
-  if (value === null) return frame("n", new Uint8Array(0));
+// The values come from the observed graph, which decides how deeply they nest, so
+// no walk below recurses. A scalar encodes to its frame, a `Uint8Array`. A container
+// encodes to `{head, members, length}` and its bytes are written out once, at the end:
+// joining them at every level would copy the innermost value once per level.
+const JOIN_LIMIT = 256;
 
+/** The frame of a scalar, or `null` for a value that has to be opened. */
+function encodeScalar(value, open) {
+  if (value === null) return frame("n", new Uint8Array(0));
   switch (typeof value) {
     case "boolean":
       return frame("b", TEXT.encode(value ? "1" : "0"));
@@ -258,56 +264,160 @@ function encodeValue(value, path, seen) {
       break;
     default:
       // `undefined`, `function`, `symbol`.
-      throw undefinedEncoding(value, path);
+      throw undefinedEncoding(value, pathOf(open));
   }
+  if (value instanceof ArrayBuffer) return frame("y", new Uint8Array(value));
+  if (ArrayBuffer.isView(value)) {
+    return frame("y", new Uint8Array(value.buffer, value.byteOffset, value.byteLength));
+  }
+  return null;
+}
 
-  if (seen.has(value)) {
-    throw new ReplayEncodingError(
-      `${path}: the observed value is cyclic; a cycle has no canonical encoding, and ` +
-        "following it would not terminate",
-    );
+/** Start a container: `items` is what it holds, a mapping as key, value, key, value. */
+function openContainer(value, open) {
+  // Order PRESERVED: sequence order is part of the value.
+  if (Array.isArray(value)) return { tag: "l", value, items: value, nodes: [] };
+  if (value instanceof Set) return { tag: "t", value, items: [...value], nodes: [] };
+  if (value instanceof Map || isPlainObject(value)) {
+    // A `Map` and a plain object are both mappings here, deliberately: an
+    // `observe()` returns whichever the graph finds natural, and the labelled
+    // contents are the value either way.
+    const items = [];
+    for (const [key, item] of value instanceof Map ? value : Object.entries(value)) {
+      items.push(key, item);
+    }
+    return { tag: "m", value, items, nodes: [] };
   }
-  seen.add(value);
+  throw undefinedEncoding(value, pathOf(open));
+}
+
+/** Finish a container whose items are all encoded. */
+function closeContainer({ tag, nodes }) {
+  let members = nodes;
+  if (tag === "t") {
+    // Sorted by each member's OWN encoded bytes: iteration order is insertion
+    // order in JavaScript, and insertion order is not part of a set's value.
+    members.sort(compareNodes);
+  } else if (tag === "m" && nodes.length > 2) {
+    // Sorted by encoded bytes: property/insertion order is not part of the
+    // value, and mixed-type keys have no other mutual order.
+    const entries = [];
+    for (let i = 0; i < nodes.length; i += 2) entries.push([nodes[i], nodes[i + 1]]);
+    entries.sort((a, b) => compareNodes(a[0], b[0]) || compareNodes(a[1], b[1]));
+    members = entries.flat();
+  }
+  let size = 0;
+  for (const member of members) size += member.length;
+  const head = TEXT.encode(`${tag}${size}:`);
+  const node = { head, members, length: head.length + size };
+  // Joining a small container right away costs little and saves its objects. The
+  // limit depends on the length alone, so equal encodings always have equal shapes.
+  return node.length <= JOIN_LIMIT ? treeBytes(node) : node;
+}
+
+/**
+ * The order of the bytes of two encoded values.
+ *
+ * Every encoding starts with its own length, so none is a proper prefix of another
+ * and the first pair of members that differs decides.
+ */
+function compareNodes(a, b) {
+  const order = compareBytes(a.head ?? a, b.head ?? b);
+  if (order !== 0 || a.head === undefined) return order;
+  // Equal heads: the same kind of container, with the same number of bytes.
+  const pending = [{ a: a.members, b: b.members, next: 0 }];
+  while (pending.length > 0) {
+    const level = pending[pending.length - 1];
+    if (level.next === level.a.length) {
+      pending.pop();
+      continue;
+    }
+    const x = level.a[level.next];
+    const y = level.b[level.next];
+    level.next += 1;
+    const found = compareBytes(x.head ?? x, y.head ?? y);
+    if (found !== 0) return found;
+    if (x.head !== undefined) pending.push({ a: x.members, b: y.members, next: 0 });
+  }
+  return 0;
+}
+
+/** Where the item being encoded sits, for an error message. */
+function pathOf(open) {
+  let path = "value";
+  for (const { tag, items, nodes } of open) {
+    const at = nodes.length;
+    if (tag === "l") path += `[${at}]`;
+    else if (tag === "t") path += `{${at}}`;
+    else path += at % 2 === 0 ? "[key]" : `[${keyText(items[at - 1])}]`;
+  }
+  return path;
+}
+
+function keyText(key) {
   try {
-    if (value instanceof ArrayBuffer) return frame("y", new Uint8Array(value.slice(0)));
-    if (ArrayBuffer.isView(value)) {
-      const { buffer, byteOffset, byteLength } = value;
-      return frame("y", new Uint8Array(buffer.slice(byteOffset, byteOffset + byteLength)));
-    }
-    if (Array.isArray(value)) {
-      // Order PRESERVED: sequence order is part of the value.
-      return frame(
-        "l",
-        concatBytes(value.map((item, index) => encodeValue(item, `${path}[${index}]`, seen))),
-      );
-    }
-    if (value instanceof Set) {
-      // Sorted by each member's OWN encoded bytes: iteration order is insertion
-      // order in JavaScript, and insertion order is not part of a set's value.
-      const members = [...value].map((item, index) => encodeValue(item, `${path}{${index}}`, seen));
-      members.sort(compareBytes);
-      return frame("t", concatBytes(members));
-    }
-    if (value instanceof Map || isPlainObject(value)) {
-      // A `Map` and a plain object are both mappings here, deliberately: an
-      // `observe()` returns whichever the graph finds natural, and the labelled
-      // contents are the value either way.
-      const entries = value instanceof Map ? [...value.entries()] : Object.entries(value);
-      const encoded = entries.map(([key, item]) =>
-        concatBytes([
-          encodeValue(key, `${path}[key]`, seen),
-          encodeValue(item, `${path}[${String(key)}]`, seen),
-        ]),
-      );
-      // Sorted by encoded bytes: property/insertion order is not part of the
-      // value, and mixed-type keys have no other mutual order.
-      encoded.sort(compareBytes);
-      return frame("m", concatBytes(encoded));
-    }
-    throw undefinedEncoding(value, path);
-  } finally {
-    seen.delete(value);
+    return String(key);
+  } catch {
+    // No string form, or one nested too deeply for the host to build.
+    return describe(key);
   }
+}
+
+function encodeTree(root) {
+  // The containers around `value`, outermost first.
+  const open = [];
+  const ancestors = new Set();
+  let value = root;
+  for (;;) {
+    let node = encodeScalar(value, open);
+    if (node === null) {
+      if (ancestors.has(value)) {
+        throw new ReplayEncodingError(
+          `${pathOf(open)}: the observed value is cyclic; a cycle has no canonical encoding, ` +
+            "and following it would not terminate",
+        );
+      }
+      const container = openContainer(value, open);
+      ancestors.add(value);
+      open.push(container);
+    }
+    for (;;) {
+      if (node !== null) {
+        if (open.length === 0) return node;
+        open[open.length - 1].nodes.push(node);
+      }
+      const top = open[open.length - 1];
+      if (top.nodes.length < top.items.length) {
+        value = top.items[top.nodes.length];
+        break;
+      }
+      open.pop();
+      ancestors.delete(top.value);
+      node = closeContainer(top);
+    }
+  }
+}
+
+function treeBytes(root) {
+  if (root.head === undefined) return root;
+  const out = new Uint8Array(root.length);
+  out.set(root.head);
+  let at = root.head.length;
+  const pending = [{ members: root.members, next: 0 }];
+  while (pending.length > 0) {
+    const level = pending[pending.length - 1];
+    if (level.next === level.members.length) {
+      pending.pop();
+      continue;
+    }
+    const node = level.members[level.next];
+    level.next += 1;
+    const bytes = node.head ?? node;
+    out.set(bytes, at);
+    at += bytes.length;
+    if (node.head !== undefined) pending.push({ members: node.members, next: 0 });
+  }
+  return out;
 }
 
 /**
@@ -318,7 +428,7 @@ function encodeValue(value, path, seen) {
  * encoding throws `ReplayEncodingError` rather than degrading to a host default.
  */
 export function canonicalBytes(value) {
-  return encodeValue(value, "value", new Set());
+  return treeBytes(encodeTree(value));
 }
 
 const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, "0"));

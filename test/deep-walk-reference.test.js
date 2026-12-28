@@ -16,6 +16,7 @@ import {
 } from "../src/lossless-tree-crdt.js";
 import { decodeMsgpackValue, encodeMsgpackValue } from "../src/msgpack-codec.js";
 import { Context } from "../src/reactive.js";
+import { ReplayEncodingError, canonicalBytes } from "../src/replay.js";
 import { SemTree } from "../src/sem-tree.js";
 import { Block, align, blockKey } from "../src/stable-id.js";
 import { ChartDef, StateChart } from "../src/statechart.js";
@@ -444,4 +445,63 @@ test("a MessagePack key __proto__ is a field and does not set the prototype", ()
   const decoded = decodeMsgpackValue(encodeMsgpackValue(value));
   assert.equal(decoded.polluted, undefined);
   assert.equal(JSON.stringify(decoded), JSON.stringify(value));
+});
+
+/** The recursive replay encoding, as text with one character per byte. */
+function referenceEncoding(value) {
+  const frame = (tag, body) => `${tag}${body.length}:${body}`;
+  const latin1 = (bytes) => Buffer.from(bytes).toString("latin1");
+  const sorted = (items) => items.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)).join("");
+  if (value === null) return frame("n", "");
+  if (typeof value === "boolean") return frame("b", value ? "1" : "0");
+  if (typeof value === "bigint") return frame("i", String(value));
+  if (typeof value === "string") return frame("s", latin1(value));
+  if (typeof value === "number") {
+    const bytes = Buffer.alloc(8);
+    bytes.writeDoubleBE(value);
+    return frame("f", latin1(bytes));
+  }
+  if (value instanceof Uint8Array) return frame("y", latin1(value));
+  if (Array.isArray(value)) return frame("l", value.map(referenceEncoding).join(""));
+  if (value instanceof Set) return frame("t", sorted([...value].map(referenceEncoding)));
+  const entries = value instanceof Map ? [...value] : Object.entries(value);
+  return frame("m", sorted(entries.map((entry) => entry.map(referenceEncoding).join(""))));
+}
+
+test("replay encoding", () => {
+  const random = seeded(17);
+  const strings = ["", "a", "ab", "b", "é", "😀", "x".repeat(300)];
+  const leaves = [null, true, false, 0, -0, 1.5, NaN, 1n, -20n, 2n ** 64n, ...strings];
+  const value = (depth) => {
+    const kind = random(depth > 0 ? 8 : 3);
+    if (kind < 2) return pick(random, leaves);
+    if (kind === 2) return Uint8Array.from(range(random(4)));
+    const items = range(random(5)).map(() => value(depth - 1));
+    if (kind < 5) return items;
+    if (kind === 5) return new Set(items);
+    if (kind === 6) return new Map(items.map((item) => [value(depth - 1), item]));
+    return Object.fromEntries(items.map((item) => [pick(random, strings), item]));
+  };
+  for (let i = 0; i < 5000; i++) {
+    const sample = value(5);
+    assert.equal(Buffer.from(canonicalBytes(sample)).toString("latin1"), referenceEncoding(sample));
+  }
+});
+
+test("a replay encoding error names the place of the value", () => {
+  const cyclic = { a: [0] };
+  cyclic.a.push(cyclic);
+  for (const [value, message] of [
+    [undefined, "value: undefined"],
+    [[1, { k: [Symbol("s")] }], "value[1][k][0]: symbol"],
+    [new Set([1, undefined]), "value{1}: undefined"],
+    [new Map([[[undefined], 1]]), "value[key][0]: undefined"],
+    [new Map([[[1, 2], new Date(0)]]), "value[1,2]: Date"],
+    [cyclic, "value[a][1]: the observed value is cyclic"],
+  ]) {
+    assert.throws(
+      () => canonicalBytes(value),
+      (error) => error instanceof ReplayEncodingError && error.message.startsWith(message),
+    );
+  }
 });

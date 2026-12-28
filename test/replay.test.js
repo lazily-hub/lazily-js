@@ -436,3 +436,77 @@ test("identityDigest is injective over the canonical bytes", () => {
   assert.equal(hex.length, canonicalBytes(value).length * 2);
   assert.equal(canonicalDigest(value), hex);
 });
+
+// -- depth ----------------------------------------------------------------------
+
+function nested(depth, wrap, inner) {
+  let value = inner;
+  for (let i = 0; i < depth; i++) value = wrap(value);
+  return value;
+}
+
+/** The byte length of `inner` bytes wrapped `depth` times by a frame plus `extra` bytes. */
+function framedLength(depth, inner, extra = 0) {
+  let length = inner;
+  for (let i = 0; i < depth; i++) length += extra + 2 + String(length + extra).length;
+  return length;
+}
+
+for (const depth of [20_000, 200_000]) {
+  test(`values nested ${depth} levels have an encoding`, () => {
+    // `n0:` is 3 bytes, `s1:v` is 4 and `s1:a` with `b1:1` is 8.
+    for (const [wrap, extra] of [
+      [(v) => [v], 0],
+      [(v) => new Set([v]), 0],
+      [(v) => ({ v }), 4],
+      [(v) => new Map([[v, null]]), 3],
+      [(v) => ({ v, a: true }), 12],
+    ]) {
+      const bytes = canonicalBytes(nested(depth, wrap, null));
+      assert.equal(bytes.length, framedLength(depth, 3, extra));
+    }
+    // Two deep members are put in order by the one byte that differs.
+    const deep = (inner) => nested(depth, (v) => [v], inner);
+    assert.deepEqual(
+      canonicalBytes(new Set([deep(1n), deep(2n)])),
+      canonicalBytes(new Set([deep(2n), deep(1n)])),
+    );
+    // A bad value at the bottom is still reported as one, and so is a cycle.
+    assert.throws(() => canonicalBytes(deep(undefined)), ReplayEncodingError);
+    const bottom = [];
+    const cyclic = nested(depth, (v) => [v], bottom);
+    bottom.push(cyclic);
+    assert.throws(() => canonicalBytes(cyclic), ReplayEncodingError);
+    const keyed = new Map([[deep(1n), undefined]]);
+    assert.throws(() => canonicalBytes(keyed), ReplayEncodingError);
+  });
+}
+
+test("a deep payload and a deep cell go through the harness", () => {
+  const deep = (inner) => nested(20_000, (v) => [v], inner);
+  const build = () => {
+    let last = null;
+    return {
+      apply: (event) => (last = event.payload),
+      observe: () => ({ last }),
+    };
+  };
+  const harness = new ReplayHarness(build);
+  const log = ReplayLog.fromRecords([["set", deep(1n)]]);
+  const fingerprint = harness.prove(log);
+  const changed = new ReplayHarness(() => ({ ...build(), observe: () => ({ last: deep(2n) }) }));
+  assert.equal(changed.check(log, fingerprint)[0].label, "last");
+});
+
+test("a mapping key without a string form has an encoding", () => {
+  const key = Object.create(null);
+  assert.equal(Buffer.from(canonicalBytes(new Map([[key, 1n]]))).toString(), "m7:m0:i1:1");
+  assert.throws(
+    () => canonicalBytes(new Map([[key, undefined]])),
+    /^ReplayEncodingError: value\[\[object with no constructor name\]\]: undefined has no/,
+  );
+});
+
+test("a hole in an array is refused like the undefined it reads as", () => {
+  assert.throws(() => canonicalBytes([1n, , 2n]), /^ReplayEncodingError: value\[1\]: undefined/);
+});
