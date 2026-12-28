@@ -206,7 +206,8 @@ threw runs again when something it reads changes. An effect also stays
 subscribed when a computed it reads throws, or when its cleanup throws.
 
 A teardown scope disposes all its nodes even when a cleanup throws. `end()` then
-throws the first error.
+throws the first error. `AsyncContext.dispose()` does the same: it runs every
+cleanup, then rejects with the first error.
 
 ```js
 import { createContext } from "@lazily-hub/lazily-js/reactive";

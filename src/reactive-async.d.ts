@@ -109,7 +109,8 @@ export class AsyncContext {
   disposeSignal(handle: AsyncSignalHandle<unknown>): Promise<void>;
   /** @deprecated Signal handles are retired by the Cell kernel. */
   isSignalActive(handle: AsyncSignalHandle<unknown>): boolean;
-  /** Dispose the context: abort in-flight work and await active cleanups. */
+  /** Dispose the context: abort in-flight work and await active cleanups.
+   * When cleanups throw, it rejects with the first error after all have run. */
   dispose(): Promise<void>;
 
   /** Tear down an async derived slot: mark the surviving cone stale, supersede

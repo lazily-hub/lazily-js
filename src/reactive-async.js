@@ -602,7 +602,8 @@ export class AsyncContext {
   }
 
   /** Dispose the whole context: abort every in-flight compute and effect body,
-   * then await all active effect cleanups. */
+   * then await all active effect cleanups. An error does not stop the others: the
+   * first one rejects the promise when every cleanup has run. */
   async dispose() {
     const nodes = this.#nodes;
     for (let id = 0; id < nodes.length; id++) {
@@ -633,8 +634,16 @@ export class AsyncContext {
         node.cleanup = null;
       }
     }
+    let first;
     for (const cleanup of cleanups) {
-      await cleanup();
+      try {
+        await cleanup();
+      } catch (error) {
+        first ??= { error };
+      }
+    }
+    if (first) {
+      throw first.error;
     }
   }
 

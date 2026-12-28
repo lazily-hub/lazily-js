@@ -1,5 +1,5 @@
 // A scope that ends disposes every member, also when a cleanup throws. The
-// caller gets the first error.
+// caller gets the first error. AsyncContext.dispose() does the same for its cleanups.
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -117,3 +117,39 @@ for (const [name, Cx] of Object.entries({ Context, ThreadSafeContext, AsyncConte
     await assertGone(ctx, again);
   });
 }
+
+test("AsyncContext: dispose() runs every cleanup when some throw", async () => {
+  // Any value can be thrown, and a cleanup can throw or reject.
+  for (const first of [new Error("first"), undefined]) {
+    const ctx = new AsyncContext();
+    const s = ctx.source(0);
+    const cleaned = [];
+    const cleanups = [
+      () => {},
+      () => {
+        throw first;
+      },
+      async () => {
+        await null;
+        throw new Error("second");
+      },
+      () => {},
+    ];
+    cleanups.forEach((cleanup, i) => {
+      ctx.effectAsync((c) => {
+        c.get(s);
+        return () => {
+          cleaned.push(i);
+          return cleanup();
+        };
+      });
+    });
+    await ctx.settle();
+    const got = await thrown(() => ctx.dispose());
+    assert.deepEqual(cleaned, [0, 1, 2, 3], "every cleanup ran once, in creation order");
+    assert.equal(got.length, 1);
+    assert.equal(got[0], first);
+    assert.deepEqual(await thrown(() => ctx.dispose()), [], "a second dispose() does nothing");
+    assert.deepEqual(cleaned, [0, 1, 2, 3]);
+  }
+});
