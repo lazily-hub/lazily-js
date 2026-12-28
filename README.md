@@ -536,6 +536,12 @@ and `ackThrough` before treating an acknowledgement as committed. Reopening the
 same database and channel restores the durable cursor and only unacknowledged
 frames.
 
+Three methods keep the outbox of a slow peer small. `coalesceToSnapshot` replaces
+unacknowledged state frames with one covering snapshot. `fuseQueueBatch` joins
+queue frames that the peer has not applied into one delta. `reclaimUnacked` drops
+the frames of an evicted peer. `peerEscalationRung` says when a peer needs
+backpressure, replay or eviction.
+
 ## IPC wire types and capability negotiation
 
 Every IPC value round-trips the canonical externally-tagged

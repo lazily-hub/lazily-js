@@ -11,6 +11,7 @@ export class IndexedDbStore implements OutboxStore {
   static open(options: IndexedDbStoreOptions): Promise<IndexedDbStore>;
   put(epoch: number, frame: Uint8Array): Promise<void>;
   deleteThrough(epoch: number): Promise<void>;
+  replaceThrough(epoch: number, frame: Uint8Array): Promise<void>;
   scanAfter(cursor: number): Array<[number, Uint8Array]>;
   loadCursor(): number;
   saveCursor(epoch: number): Promise<void>;

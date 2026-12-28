@@ -1348,7 +1348,9 @@ export class ResyncCoordinator {
 
 // A byte-oriented OutboxStore is any object with
 // put/deleteThrough/scanAfter/loadCursor/saveCursor. Stores are deliberately
-// protocol-dumb; Outbox is the one append/ack/replay implementation.
+// protocol-dumb; Outbox is the one append/ack/replay implementation. The optional
+// replaceThrough(epoch, frame) puts a frame and deletes every earlier one in one
+// atomic step; a store without it never fuses queue frames.
 export class Outbox {
   constructor(store) {
     this.store = store;
@@ -1391,6 +1393,119 @@ export class Outbox {
       .map(([epoch]) => epoch)
       .sort((a, b) => a - b);
   }
+
+  // The number of unacked frames: the fill level a host compares with its watermark.
+  retainedDepth() {
+    return this.store.scanAfter(this.ackedThrough).length;
+  }
+
+  // Replace the unacked state frames through `epoch` with `snapshot`, an IpcMessage
+  // holding the Snapshot of the sender's state at `epoch`. Later frames stay. Returns
+  // whether it did (a promise of it over an async store).
+  //
+  // Declined, with nothing changed, when a frame is not graph state: a snapshot would
+  // discard a queue reader's position. Also when `epoch` falls inside a retained
+  // multi-epoch delta, which the receiver would then ignore.
+  coalesceToSnapshot(epoch, snapshot) {
+    if (!snapshot.isSnapshot || snapshot.snapshot.epoch !== epoch) return false;
+    const retained = this.replayFrom(this.ackedThrough);
+    const covered = retained.filter(([at]) => at <= epoch);
+    if (covered.length === 0 || !covered.every(([, msg]) => isStateFrame(msg))) return false;
+    const next = retained[covered.length]?.[1];
+    if (next?.isDelta && next.delta.baseEpoch < epoch) return false;
+    // The snapshot first: a crash in between leaves deltas that it supersedes.
+    const remove = () => this.store.deleteThrough(epoch - 1);
+    return whenDone(whenDone(this.store.put(epoch, snapshot.encodeJson()), remove), () => true);
+  }
+
+  // Fuse the oldest unacked frames, as far as they are deltas of only QueuePush or only
+  // QueuePop ops, into one delta with the same ops in the same order. Returns whether it
+  // did (a promise of it over an async store).
+  //
+  // Only for frames the peer has not applied. A peer that applied a part of the run
+  // ignores the fused delta, whose base epoch is behind it.
+  fuseQueueBatch() {
+    if (typeof this.store.replaceThrough !== "function") return false;
+    const run = [];
+    let direction;
+    for (const [epoch, msg] of this.replayFrom(this.ackedThrough)) {
+      const found = msg.isDelta && msg.delta.epoch === epoch ? queueDirection(msg.delta) : null;
+      if (found === null) break;
+      if (run.length > 0) {
+        if (found !== direction || msg.delta.baseEpoch !== run[run.length - 1].epoch) break;
+      }
+      direction = found;
+      run.push(msg.delta);
+    }
+    if (run.length < 2) return false;
+    const fused = new Delta({
+      baseEpoch: run[0].baseEpoch,
+      epoch: run[run.length - 1].epoch,
+      ops: run.flatMap((delta) => delta.ops),
+    });
+    const frame = IpcMessage.delta(fused).encodeJson();
+    return whenDone(this.store.replaceThrough(fused.epoch, frame), () => true);
+  }
+
+  // Drop every unacked frame of an evicted peer. The ack cursor does not move: the peer
+  // never confirmed them, and it comes back as a fresh receiver that needs a Snapshot.
+  reclaimUnacked() {
+    const epochs = this.retainedEpochs();
+    if (epochs.length === 0) return undefined;
+    return this.store.deleteThrough(epochs[epochs.length - 1]);
+  }
+}
+
+// Run `next` after a store call that may be asynchronous.
+function whenDone(result, next) {
+  return result && typeof result.then === "function" ? result.then(next) : next();
+}
+
+function isStateFrame(msg) {
+  if (msg.isSnapshot) return true;
+  return msg.isDelta && !msg.delta.ops.some(isQueueOp);
+}
+
+function isQueueOp(op) {
+  return (
+    op instanceof DeltaOpQueuePush ||
+    op instanceof DeltaOpQueuePop ||
+    op instanceof DeltaOpQueueClose
+  );
+}
+
+// The one queue op a delta consists of, or null.
+function queueDirection(delta) {
+  for (const type of [DeltaOpQueuePush, DeltaOpQueuePop]) {
+    if (delta.ops.length > 0 && delta.ops.every((op) => op instanceof type)) return type;
+  }
+  return null;
+}
+
+// How far a host has to go with a peer that falls behind (spec § Partition & eviction).
+export const PeerEscalationRung = /* @__PURE__ */ Object.freeze({
+  Healthy: "healthy",
+  Backpressure: "backpressure",
+  RetainAndReplay: "retain_and_replay",
+  Evict: "evict",
+});
+
+// The rung for one peer, from that peer's own state. A peer is evicted when its liveness
+// lease has expired, or when its bounded op-log outbox overflows and its source can
+// neither coalesce nor stop. Missing acks alone never evict.
+export function peerEscalationRung({
+  leaseFresh,
+  isFull = false,
+  partitioned = false,
+  uncoalescibleOverflow = false,
+}) {
+  assertBoolean(leaseFresh, "leaseFresh");
+  assertBoolean(isFull, "isFull");
+  assertBoolean(partitioned, "partitioned");
+  assertBoolean(uncoalescibleOverflow, "uncoalescibleOverflow");
+  if (!leaseFresh || uncoalescibleOverflow) return PeerEscalationRung.Evict;
+  if (partitioned) return PeerEscalationRung.RetainAndReplay;
+  return isFull ? PeerEscalationRung.Backpressure : PeerEscalationRung.Healthy;
 }
 
 export class InMemoryStore {
@@ -1407,6 +1522,11 @@ export class InMemoryStore {
     for (const key of this.entries.keys()) {
       if (key <= epoch) this.entries.delete(key);
     }
+  }
+
+  replaceThrough(epoch, frame) {
+    this.deleteThrough(epoch);
+    this.put(epoch, frame);
   }
 
   scanAfter(epoch) {

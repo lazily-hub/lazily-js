@@ -76,8 +76,6 @@ KNOWN_UNCOVERED=(
   "durable-owner/ordered_replay.json"
   "durable-owner/projection_fingerprint.json"
   "arena_blob.json"
-  "reliable-sync/coalesce_bounds_outbox.json"
-  "reliable-sync/liveness_lease_eviction.json"
   # The canonical journal-decoder trace has no JavaScript replay runner yet.
   "reliable-sync/outbox_journal_decode.json"
 )
@@ -266,7 +264,7 @@ fi
 # coverage OK: <n>/..." line, set this to that <n>, then prove it is exact by
 # temporarily setting it to <n>+1 and watching this guard fail. A floor you
 # never watched fail is a floor you have not verified.
-MIN_FIXTURES="${MIN_FIXTURES:-161}"
+MIN_FIXTURES="${MIN_FIXTURES:-163}"
 if [ "$total" -eq 0 ]; then
   echo "ERROR: the corpus at $SPEC_DIR listed ZERO fixtures." >&2
   echo "       Every check above is vacuously green over an empty population." >&2

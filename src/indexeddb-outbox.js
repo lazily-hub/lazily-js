@@ -87,6 +87,17 @@ export class IndexedDbStore {
     for (const key of keys) this.#entries.delete(key);
   }
 
+  async replaceThrough(epoch, frame) {
+    const bytes = Uint8Array.from(frame);
+    const keys = [...this.#entries.keys()].filter((key) => key <= epoch);
+    await this.#transaction("frames", "readwrite", (store) => {
+      for (const key of keys) store.delete([this.#channel, key]);
+      store.put({ channel: this.#channel, epoch, frame: bytes });
+    });
+    for (const key of keys) this.#entries.delete(key);
+    this.#entries.set(epoch, bytes);
+  }
+
   scanAfter(epoch) {
     return [...this.#entries]
       .filter(([key]) => key > epoch)

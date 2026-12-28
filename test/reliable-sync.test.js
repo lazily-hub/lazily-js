@@ -11,18 +11,21 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { assertKey, assertKeyWith, requireFlag } from "./support/assert-key.js";
+import { assertKey, assertKeyWith, excuseKey, requireFlag } from "./support/assert-key.js";
 import { scenarios } from "./support/scenario.js";
 
 import {
   Delta,
+  DeltaOp,
   DriverError,
   IpcMessage,
   InMemoryOutbox,
   InMemoryStore,
+  NodeSnapshot,
   OrSet,
   OutboxAck,
   Outbox,
+  PeerEscalationRung,
   Progress,
   ResyncAction,
   ResyncCoordinator,
@@ -31,8 +34,12 @@ import {
   SyncDriver,
   WireLwwRegister,
   WireStamp,
+  peerEscalationRung,
   wireStampGreater,
 } from "../src/index.js";
+import { BarrierCell } from "../src/coordination.js";
+import { QueueCell, QueuePushError, VecDequeStorage } from "../src/queue.js";
+import { Context } from "../src/reactive.js";
 
 import { specPath } from "./spec-corpus.cjs";
 
@@ -1046,4 +1053,495 @@ test("sync-driver: gap then covering snapshot converges", () => {
   const p = d.tick();
   assert.equal(p.applied.length, 1);
   assert.equal(d.lastEpoch(), 5, "snapshot restored convergence");
+});
+
+// -- coalesce_bounds_outbox.json ----------------------------------------------
+
+/** A Snapshot message of a `foldFrame` state. */
+const snapshotOf = (epoch, state) =>
+  IpcMessage.snapshot(
+    new Snapshot({
+      epoch,
+      nodes: [...state].map(([node, bytes]) => NodeSnapshot.payload(node, "bytes", bytes)),
+    }),
+  );
+
+/** Assert every key of `block` against the observation of the same name. */
+function assertObserved(block, observed, where) {
+  assert.deepEqual(Object.keys(observed).sort(), Object.keys(block).sort(), where);
+  for (const key of Object.keys(block)) {
+    const value = observed[key];
+    if (value instanceof Excuse) excuseKey(block, key, value.reason);
+    else assertKey(block, key, value, where);
+  }
+}
+
+class Excuse {
+  constructor(reason) {
+    this.reason = reason;
+  }
+}
+
+/** An outbox holding `deltas`, and a receiver at `cursor` that has seen none of them. */
+function stalledPeer(deltas, cursor) {
+  const outbox = new InMemoryOutbox();
+  for (const delta of deltas) outbox.append(delta.epoch, IpcMessage.delta(delta));
+  return { outbox, receiver: new ResyncCoordinator(cursor) };
+}
+
+/** Deliver every retained frame; returns the actions and the applied messages. */
+function deliver(outbox, receiver) {
+  const actions = [];
+  const applied = [];
+  for (const [, message] of outbox.replayFrom(receiver.lastEpoch)) {
+    const { action } = receiver.ingest(message);
+    actions.push(action);
+    if (action === ResyncAction.Apply) applied.push(message);
+  }
+  return { actions, applied };
+}
+
+const foldAll = (messages) => {
+  const state = new Map();
+  for (const message of messages) foldFrame(state, message);
+  return stateWire(state);
+};
+
+const queueOps = (messages) => messages.flatMap((m) => m.delta.ops.map((op) => op.toWire()));
+
+test("reliable-sync: coalesce_bounds_outbox.json", () => {
+  const fx = loadFixture("coalesce_bounds_outbox.json");
+  assert.equal(fx.model, "OutboxCoalesce");
+
+  for (const sc of scenarios(fx)) {
+    const from = sc.peer_acked_through;
+    const deltas = (sc.appended ?? []).map((wire) => Delta.fromWire(wire));
+    switch (sc.name) {
+      case "state_suffix_collapses_to_snapshot": {
+        const { outbox, receiver } = stalledPeer(deltas, from);
+        assert.equal(outbox.retainedDepth(), sc.retained_before);
+
+        const full = deliver(outbox, new ResyncCoordinator(from));
+        assert.equal(sc.coalesce.mode, "snapshot_supersede");
+        const wire = sc.coalesce.wire.Snapshot;
+        const merged = new Map(wire.nodes.map((n) => [n.node, n.payload.Inline]));
+        assert.equal(
+          outbox.coalesceToSnapshot(wire.epoch, snapshotOf(wire.epoch, merged)),
+          !requireFlag(sc.coalesce.declined, `${sc.name}: declined`),
+        );
+        assert.equal(outbox.retainedDepth(), sc.retained_after);
+
+        const start = receiver.lastEpoch;
+        const { actions, applied } = deliver(outbox, receiver);
+        assert.deepEqual(
+          applied.map((m) => m.isSnapshot),
+          [true],
+        );
+        assertObserved(
+          sc.expect,
+          {
+            receiver_from_last_epoch: start,
+            action: actions.join(),
+            receiver_last_epoch_after: receiver.lastEpoch,
+            graph_equals_full_run:
+              JSON.stringify(foldAll(applied)) === JSON.stringify(foldAll(full.applied)),
+            effects_observed_identical: new Excuse(
+              "the receiver folds node state and runs no effects, so nothing here observes " +
+                "one; `graph_equals_full_run` is what the snapshot can be compared on",
+            ),
+          },
+          sc.name,
+        );
+        break;
+      }
+      case "oplog_declines_snapshot_fuses_batch": {
+        const { outbox, receiver } = stalledPeer(deltas, from);
+        assert.equal(outbox.retainedDepth(), sc.retained_before);
+
+        const unit = deliver(outbox, new ResyncCoordinator(from));
+        const last = deltas.at(-1).epoch;
+        assert.equal(
+          !outbox.coalesceToSnapshot(last, snapshotOf(last, new Map())),
+          requireFlag(sc.coalesce.declined_snapshot, `${sc.name}: declined_snapshot`),
+        );
+        assert.equal(outbox.retainedDepth(), sc.retained_before, "declining changes nothing");
+        assert.equal(sc.coalesce.mode, "batch_fusion");
+        assert.equal(outbox.fuseQueueBatch(), true);
+        assert.equal(outbox.retainedDepth(), sc.frames_after);
+        assert.deepEqual(outbox.replayFrom(from)[0][1].toWire(), sc.coalesce.wire);
+
+        const start = receiver.lastEpoch;
+        const { actions, applied } = deliver(outbox, receiver);
+        // Each receiver appends to a queue, so order and count are both visible.
+        const consume = (messages) => {
+          const queue = new QueueCell(new Context());
+          for (const op of queueOps(messages)) queue.tryPush(op.QueuePush.payload.Inline[0]);
+          return queue.core.elements();
+        };
+        const appended = deltas.flatMap((d) => d.ops.map((op) => op.toWire()));
+        const text = (ops) => ops.map((op) => JSON.stringify(op));
+        const elements = consume(applied);
+        assertObserved(
+          sc.expect,
+          {
+            receiver_from_last_epoch: start,
+            action: actions.join(),
+            receiver_last_epoch_after: receiver.lastEpoch,
+            order_preserved: text(queueOps(applied)).join() === text(appended).join(),
+            fold_equivalent: elements.join() === consume(unit.applied).join(),
+            // Fusing drops no element, so only a full source queue can bound them.
+            memory_bounded_by: elements.length === appended.length ? "source_is_full" : "outbox",
+            element_multiset_preserved:
+              text(queueOps(applied)).sort().join() === text(appended).sort().join(),
+          },
+          sc.name,
+        );
+        break;
+      }
+      case "non_ack_fills_then_ack_drains_cursor_queue": {
+        const outbox = new InMemoryOutbox();
+        for (const epoch of sc.appended_epochs) outbox.append(epoch, dframe(epoch - 1, epoch));
+        assert.equal(outbox.retainedDepth(), sc.retained_before_ack);
+        const before = outbox.retainedEpochs();
+        outbox.ackThrough(sc.outbox_ack.through_epoch);
+        const after = outbox.retainedEpochs();
+        const dequeued = before.filter((epoch) => !after.includes(epoch));
+        assertObserved(
+          sc.expect,
+          {
+            retained_after_ack: outbox.retainedDepth(),
+            retained_epochs_after: after,
+            dequeue_is_fifo_front: [...dequeued, ...after].join() === before.join(),
+          },
+          sc.name,
+        );
+        break;
+      }
+      default:
+        assert.fail(`coalesce_bounds_outbox: unknown scenario \`${sc.name}\``);
+    }
+  }
+});
+
+test("reliable-sync: a snapshot replaces only the state frames it covers", () => {
+  const set = (node, byte) => DeltaOp.cellSet(node, [byte]);
+  const delta = (baseEpoch, epoch, ...ops) => new Delta({ baseEpoch, epoch, ops });
+  const covering = (epoch) => snapshotOf(epoch, new Map([[1, [epoch]]]));
+  const outboxOf = (...deltas) => stalledPeer(deltas, 0).outbox;
+
+  const outbox = outboxOf(delta(0, 1, set(1, 1)), delta(1, 2, set(1, 2)), delta(2, 3, set(2, 3)));
+  assert.equal(outbox.coalesceToSnapshot(2, covering(2)), true);
+  assert.deepEqual(outbox.retainedEpochs(), [2, 3]);
+  const receiver = new ResyncCoordinator(1);
+  const { applied } = deliver(outbox, receiver);
+  assert.equal(receiver.lastEpoch, 3);
+  assert.deepEqual(foldAll(applied), { 1: [2], 2: [3] });
+
+  const declines = (deltas, epoch, snapshot) => {
+    const box = outboxOf(...deltas);
+    const before = box.replayFrom(0).map(([at, m]) => [at, m.toWire()]);
+    assert.equal(box.coalesceToSnapshot(epoch, snapshot), false);
+    assert.deepEqual(
+      box.replayFrom(0).map(([at, m]) => [at, m.toWire()]),
+      before,
+    );
+  };
+  // The delta 1 -> 4 would begin behind a receiver at 3.
+  declines([delta(0, 1, set(1, 1)), delta(1, 4, set(2, 4))], 3, covering(3));
+  declines([delta(0, 1, set(1, 1))], 1, covering(2));
+  declines([delta(0, 1, set(1, 1))], 1, IpcMessage.delta(delta(0, 1)));
+  declines([], 1, covering(1));
+  for (const op of [DeltaOp.queuePush(7, [1]), DeltaOp.queuePop(7), DeltaOp.queueClose(7)]) {
+    declines([delta(0, 1, set(1, 1)), delta(1, 2, op)], 2, covering(2));
+  }
+  const crdt = new InMemoryOutbox();
+  crdt.append(1, IpcMessage.fromWire({ CrdtSync: { frontier: [], ops: [] } }));
+  assert.equal(crdt.coalesceToSnapshot(1, covering(1)), false);
+
+  const acked = outboxOf(delta(0, 1, set(1, 1)));
+  acked.ackThrough(1);
+  assert.equal(acked.coalesceToSnapshot(1, covering(1)), false);
+});
+
+test("reliable-sync: only a run of one queue direction is fused", () => {
+  const push = (value) => DeltaOp.queuePush(7, [value]);
+  const pop = DeltaOp.queuePop(7);
+  const fuse = (...opLists) => {
+    const deltas = opLists.map((ops, i) => new Delta({ baseEpoch: i, epoch: i + 1, ops }));
+    const { outbox } = stalledPeer(deltas, 0);
+    const before = queueOps(outbox.replayFrom(0).map(([, m]) => m));
+    const fused = outbox.fuseQueueBatch();
+    assert.deepEqual(queueOps(outbox.replayFrom(0).map(([, m]) => m)), before);
+    return [fused, outbox.retainedEpochs()];
+  };
+  assert.deepEqual(fuse([push(1)], [push(2), push(3)], [pop], [push(4)]), [true, [2, 3, 4]]);
+  assert.deepEqual(fuse([pop], [pop]), [true, [2]]);
+  assert.deepEqual(fuse([push(1)], [pop], [push(2)]), [false, [1, 2, 3]]);
+  assert.deepEqual(fuse([push(1), pop], [push(2)]), [false, [1, 2]]);
+  assert.deepEqual(fuse([DeltaOp.queueClose(7)], [DeltaOp.queueClose(7)]), [false, [1, 2]]);
+  assert.deepEqual(fuse([], []), [false, [1, 2]]);
+  assert.deepEqual(fuse([DeltaOp.cellSet(1, [1])], [push(1)], [push(2)]), [false, [1, 2, 3]]);
+
+  // A gap in the epochs ends the run.
+  const gap = stalledPeer(
+    [
+      new Delta({ baseEpoch: 0, epoch: 1, ops: [push(1)] }),
+      new Delta({ baseEpoch: 2, epoch: 3, ops: [push(2)] }),
+    ],
+    0,
+  );
+  assert.equal(gap.outbox.fuseQueueBatch(), false);
+
+  // A store that cannot replace frames in one step keeps them as they are.
+  const plain = new InMemoryStore();
+  plain.replaceThrough = undefined;
+  const outbox = new Outbox(plain);
+  for (const epoch of [1, 2]) {
+    outbox.append(
+      epoch,
+      IpcMessage.delta(new Delta({ baseEpoch: epoch - 1, epoch, ops: [push(epoch)] })),
+    );
+  }
+  assert.equal(outbox.fuseQueueBatch(), false);
+  assert.deepEqual(outbox.retainedEpochs(), [1, 2]);
+});
+
+test("reliable-sync: reclaiming drops the unacked frames and keeps the cursor", () => {
+  const outbox = new InMemoryOutbox();
+  outbox.reclaimUnacked();
+  for (const epoch of [1, 2, 3]) outbox.append(epoch, dframe(epoch - 1, epoch));
+  outbox.ackThrough(1);
+  outbox.reclaimUnacked();
+  assert.equal(outbox.retainedDepth(), 0);
+  assert.equal(outbox.ackedThrough, 1);
+  outbox.append(4, dframe(3, 4));
+  assert.deepEqual(outbox.retainedEpochs(), [4]);
+});
+
+// -- liveness_lease_eviction.json ---------------------------------------------
+
+// The fixture calls three unacked frames a full outbox and names no number.
+const WATERMARK = 3;
+
+/** One peer channel: the sender's driver and outbox, and the peer's lease and presence. */
+function peerChannel(name) {
+  const wire = makeWire();
+  const driver = driverAt(wire, 0);
+  const lease = new WireLwwRegister(new WireStamp({ wallTime: 1, logical: 0, peer: 1 }), true);
+  const presence = new OrSet();
+  presence.add(`${name}@1`);
+  return {
+    wire,
+    driver,
+    lease,
+    presence,
+    send(epochs) {
+      for (const epoch of epochs) driver.enqueue(epoch, dframe(epoch - 1, epoch));
+      driver.tick();
+    },
+    ack(through) {
+      wire.inbound.push(IpcMessage.outboxAckMessage(new OutboxAck({ throughEpoch: through })));
+      driver.tick();
+    },
+    expireLease() {
+      lease.set(new WireStamp({ wallTime: 2, logical: 0, peer: 1 }), false);
+    },
+    isFull: () => driver.outbox.retainedDepth() >= WATERMARK,
+    rung(health = {}) {
+      return peerEscalationRung({
+        leaseFresh: lease.value,
+        isFull: this.isFull(),
+        partitioned: driver.isStalled(),
+        ...health,
+      });
+    },
+  };
+}
+
+/** A storage backend that takes writes only on the side of a partition with a quorum. */
+function quorumStorage(quorum) {
+  const storage = new VecDequeStorage();
+  return {
+    tryPush: (value) => (quorum.isOpen() ? storage.tryPush(value) : QueuePushError.Full),
+    tryPop: () => storage.tryPop(),
+    len: () => storage.len(),
+    isClosed: () => storage.isClosed(),
+    close: () => storage.close(),
+  };
+}
+
+test("reliable-sync: liveness_lease_eviction.json", () => {
+  const fx = loadFixture("liveness_lease_eviction.json");
+  assert.equal(fx.model, "PartitionEviction");
+
+  for (const sc of scenarios(fx)) {
+    switch (sc.name) {
+      case "slow_peer_backpressured_not_evicted": {
+        const channels = {};
+        for (const [name, peer] of Object.entries(sc.peers)) {
+          const channel = (channels[name] = peerChannel(name));
+          if (!requireFlag(peer.lease_fresh, `${sc.name}: ${name}`)) channel.expireLease();
+          channel.send([1, 2, 3]);
+          channel.ack(peer.acked_through);
+          assert.equal(channel.driver.outbox.retainedDepth(), peer.retained, name);
+        }
+        const { A, B } = channels;
+        // B does not hold A back: A's next frame goes out and is acked while B is full.
+        A.send([4]);
+        A.ack(4);
+        const delivered = A.wire.sent.filter((m) => m.isDelta).map((m) => m.delta.epoch);
+        assertObserved(
+          sc.expect,
+          {
+            B_evicted: B.rung() === PeerEscalationRung.Evict,
+            B_is_full: B.isFull(),
+            A_stalled_by_B:
+              A.rung() !== PeerEscalationRung.Healthy || delivered.join() !== "1,2,3,4",
+            rung: B.rung(),
+          },
+          sc.name,
+        );
+        break;
+      }
+      case "lease_expiry_evicts_and_reclaims": {
+        const peer = sc.peers.B;
+        const B = peerChannel("B");
+        B.wire.up = false;
+        B.send([1]);
+        for (const epoch of [2, 3]) B.driver.outbox.append(epoch, dframe(epoch - 1, epoch));
+        assert.equal(B.driver.outbox.retainedDepth(), peer.retained_before);
+        assert.equal(B.driver.outbox.ackedThrough, peer.acked_through);
+        const whileFresh = B.rung();
+        assert.equal(whileFresh, PeerEscalationRung.RetainAndReplay);
+
+        if (!requireFlag(peer.lease_fresh, `${sc.name}: B`)) B.expireLease();
+        const rung = B.rung();
+        if (rung === PeerEscalationRung.Evict) {
+          B.presence.removeObserved([...B.presence.adds]);
+          B.driver.outbox.reclaimUnacked();
+        }
+        assertObserved(
+          sc.expect,
+          {
+            B_evicted: rung === PeerEscalationRung.Evict,
+            orset_presence_removed: !B.presence.present(),
+            outbox_reclaimed: B.driver.outbox.retainedDepth() === 0,
+            // The backlog is the same before and after; only the lease changed.
+            eviction_gated_on: whileFresh === rung ? "backlog" : "lease_expiry",
+            rung,
+          },
+          sc.name,
+        );
+        break;
+      }
+      case "evicted_peer_rejoins_fresh_full_resync": {
+        const final = sc.sender_final_epoch;
+        // The fixture has no frames, so the sender writes one value per epoch.
+        const history = Array.from({ length: final }, (_, i) =>
+          IpcMessage.delta(
+            new Delta({ baseEpoch: i, epoch: i + 1, ops: [DeltaOp.cellSet(i % 3, [i])] }),
+          ),
+        );
+        const senderState = new Map();
+        for (const message of history) foldFrame(senderState, message);
+
+        const wire = makeWire();
+        const sender = driverAt(wire, 0);
+        sender.provider = { snapshot: () => snapshotOf(final, senderState) };
+        wire.up = false;
+        for (const message of history) sender.outbox.append(message.delta.epoch, message);
+        const presence = new OrSet();
+        presence.add("B@1");
+        const observedByEviction = [...presence.adds];
+        sender.outbox.reclaimUnacked();
+
+        // B is back: it adds itself again before the lagging remove arrives.
+        presence.add("B@2");
+        presence.removeObserved(observedByEviction);
+        const receiver = new ResyncCoordinator(sc.returning_peer_last_epoch);
+        wire.up = true;
+        wire.inbound.push(
+          IpcMessage.resyncRequestMessage(new ResyncRequest({ fromEpoch: receiver.lastEpoch })),
+        );
+        sender.onReconnect();
+        sender.tick();
+
+        const frames = wire.sent.filter((m) => m.isSnapshot || m.isDelta);
+        const actions = frames.map((m) => receiver.ingest(m).action);
+        assertObserved(
+          sc.expect,
+          {
+            action: actions.join(),
+            adopts_snapshot: frames.some((m) => m.isSnapshot),
+            replays_stale_cursor: frames.some((m) => m.isDelta),
+            receiver_last_epoch_after: receiver.lastEpoch,
+            graph_equals_full_run:
+              JSON.stringify(foldAll(frames)) === JSON.stringify(foldAll(history)),
+            add_wins_over_stale_remove: presence.present(),
+          },
+          sc.name,
+        );
+        break;
+      }
+      case "distributed_queue_minority_blocks_writes_cap": {
+        const ctx = new Context();
+        const side = (peers) => {
+          const quorum = BarrierCell.quorum(ctx, 3);
+          for (const peer of peers) quorum.arrive(peer);
+          return { quorum, queue: new QueueCell(ctx, {}, quorumStorage(quorum)) };
+        };
+        const majority = side([1, 2]);
+        const minority = side([3]);
+        for (const [name, { quorum }] of Object.entries({ majority, minority })) {
+          const flag = requireFlag(sc.queue[`${name}_has_quorum`], `${sc.name}: ${name}`);
+          assert.equal(quorum.isOpen(), flag, name);
+        }
+        assert.equal(majority.queue.tryPush("a").returns, null);
+        const refused = minority.queue.tryPush("b").returns !== null && minority.queue.len() === 0;
+
+        // The same partition over a state cell: both sides write, and the join agrees.
+        const written = (wallTime, peer, value) =>
+          new WireLwwRegister(new WireStamp({ wallTime, logical: 0, peer }), value);
+        const [left, right] = [written(5, 1, "left"), written(6, 3, "right")];
+        const [healedLeft, healedRight] = [written(5, 1, "left"), written(6, 3, "right")];
+        healedLeft.join(right);
+        healedRight.join(left);
+
+        const B = peerChannel("B");
+        B.wire.up = false;
+        B.send([1]);
+        assertObserved(
+          sc.expect,
+          {
+            minority_writes_blocked: refused,
+            // The minority still answers, without the element the majority took.
+            minority_reads_may_be_stale: minority.queue.len() < majority.queue.len(),
+            peer_dropped_on_partition: B.rung() === PeerEscalationRung.Evict,
+            queue_convergence_model: refused ? "CP" : "AP",
+            state_cell_convergence_model: healedLeft.value === healedRight.value ? "AP" : "CP",
+          },
+          sc.name,
+        );
+        break;
+      }
+      default:
+        assert.fail(`liveness_lease_eviction: unknown scenario \`${sc.name}\``);
+    }
+  }
+});
+
+test("reliable-sync: the escalation rung of a peer", () => {
+  const { Healthy, Backpressure, RetainAndReplay, Evict } = PeerEscalationRung;
+  for (const [health, rung] of [
+    [{ leaseFresh: true }, Healthy],
+    [{ leaseFresh: true, isFull: true }, Backpressure],
+    [{ leaseFresh: true, partitioned: true }, RetainAndReplay],
+    [{ leaseFresh: true, isFull: true, partitioned: true }, RetainAndReplay],
+    [{ leaseFresh: true, uncoalescibleOverflow: true }, Evict],
+    [{ leaseFresh: false }, Evict],
+  ]) {
+    assert.equal(peerEscalationRung(health), rung, JSON.stringify(health));
+  }
+  assert.throws(() => peerEscalationRung({}), TypeError);
+  assert.throws(() => peerEscalationRung({ leaseFresh: "false" }), TypeError);
 });

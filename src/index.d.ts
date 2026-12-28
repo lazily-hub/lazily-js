@@ -531,6 +531,8 @@ export interface OutboxStore {
   scanAfter(cursor: number): Array<[number, Uint8Array]>;
   loadCursor(): number;
   saveCursor(epoch: number): void | Promise<void>;
+  /** Put `frame` at `epoch` and delete every earlier frame, atomically. */
+  replaceThrough?(epoch: number, frame: Uint8Array): void | Promise<void>;
 }
 
 export class Outbox<S extends OutboxStore = OutboxStore> implements DurableOutbox {
@@ -541,7 +543,40 @@ export class Outbox<S extends OutboxStore = OutboxStore> implements DurableOutbo
   ackThrough(epoch: number): void | Promise<void>;
   replayFrom(cursor: number): Array<[number, IpcMessage]>;
   retainedEpochs(): number[];
+  /** The number of unacked frames. */
+  retainedDepth(): number;
+  /**
+   * Replace the unacked state frames through `epoch` with one covering Snapshot.
+   * Returns false, with nothing changed, when that would lose an op.
+   */
+  coalesceToSnapshot(epoch: number, snapshot: IpcMessage): boolean | Promise<boolean>;
+  /**
+   * Fuse the oldest run of same-direction queue deltas into one delta. Only for
+   * frames the peer has not applied: it ignores a fused delta that begins behind it.
+   */
+  fuseQueueBatch(): boolean | Promise<boolean>;
+  /** Drop every unacked frame of an evicted peer, without moving the ack cursor. */
+  reclaimUnacked(): void | Promise<void>;
 }
+
+export const PeerEscalationRung: {
+  readonly Healthy: "healthy";
+  readonly Backpressure: "backpressure";
+  readonly RetainAndReplay: "retain_and_replay";
+  readonly Evict: "evict";
+};
+
+export type PeerEscalationRungValue = (typeof PeerEscalationRung)[keyof typeof PeerEscalationRung];
+
+export interface PeerHealth {
+  leaseFresh: boolean;
+  isFull?: boolean;
+  partitioned?: boolean;
+  uncoalescibleOverflow?: boolean;
+}
+
+/** How far a host has to go with one peer that falls behind. */
+export function peerEscalationRung(health: PeerHealth): PeerEscalationRungValue;
 
 export class InMemoryStore implements OutboxStore {
   put(epoch: number, frame: Uint8Array): void;
@@ -549,6 +584,7 @@ export class InMemoryStore implements OutboxStore {
   scanAfter(cursor: number): Array<[number, Uint8Array]>;
   loadCursor(): number;
   saveCursor(epoch: number): void;
+  replaceThrough(epoch: number, frame: Uint8Array): void;
 }
 
 export class InMemoryOutbox extends Outbox<InMemoryStore> {}

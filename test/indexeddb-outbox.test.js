@@ -3,7 +3,7 @@ import test from "node:test";
 
 import { indexedDB } from "fake-indexeddb";
 
-import { Delta, IpcMessage, Outbox } from "../src/index.js";
+import { Delta, DeltaOp, IpcMessage, Outbox, Snapshot } from "../src/index.js";
 import { IndexedDbStore } from "../src/indexeddb-outbox.js";
 
 const frame = (epoch) => IpcMessage.delta(new Delta({ baseEpoch: epoch - 1, epoch }));
@@ -61,4 +61,52 @@ test("IndexedDbStore stale handle cannot regress serialized cursor", async () =>
   const reopenedStore = await IndexedDbStore.open({ channel: "doc", database, indexedDB });
   assert.equal(new Outbox(reopenedStore).ackedThrough, 9);
   reopenedStore.close();
+});
+
+test("IndexedDbStore keeps coalesced, fused and reclaimed frames across a restart", async () => {
+  const database = `lazily-outbox-coalesce-${Date.now()}-${Math.random()}`;
+  const push = (epoch) =>
+    IpcMessage.delta(
+      new Delta({ baseEpoch: epoch - 1, epoch, ops: [DeltaOp.queuePush(7, [epoch])] }),
+    );
+  const reopen = async (channel, use) => {
+    const store = await IndexedDbStore.open({ channel, database, indexedDB });
+    const outbox = new Outbox(store);
+    const result = await use(outbox);
+    const epochs = outbox.retainedEpochs();
+    store.close();
+    const again = await IndexedDbStore.open({ channel, database, indexedDB });
+    const frames = new Outbox(again).replayFrom(0);
+    again.close();
+    assert.deepEqual(
+      frames.map(([epoch]) => epoch),
+      epochs,
+    );
+    return [result, frames.map(([, message]) => message)];
+  };
+
+  const [coalesced, state] = await reopen("state", async (outbox) => {
+    for (const epoch of [1, 2, 3]) await outbox.append(epoch, frame(epoch));
+    return outbox.coalesceToSnapshot(2, IpcMessage.snapshot(new Snapshot({ epoch: 2 })));
+  });
+  assert.equal(coalesced, true);
+  assert.deepEqual(
+    state.map((message) => message.kind),
+    ["Snapshot", "Delta"],
+  );
+
+  const [fused, queue] = await reopen("queue", async (outbox) => {
+    for (const epoch of [1, 2, 3]) await outbox.append(epoch, push(epoch));
+    return outbox.fuseQueueBatch();
+  });
+  assert.equal(fused, true);
+  assert.equal(queue.length, 1);
+  assert.equal(queue[0].delta.baseEpoch, 0);
+  assert.equal(queue[0].delta.ops.length, 3);
+
+  const [, evicted] = await reopen("evicted", async (outbox) => {
+    for (const epoch of [1, 2]) await outbox.append(epoch, push(epoch));
+    await outbox.reclaimUnacked();
+  });
+  assert.deepEqual(evicted, []);
 });
