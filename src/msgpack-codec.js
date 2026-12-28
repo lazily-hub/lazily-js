@@ -149,7 +149,26 @@ class Packer {
   }
 }
 
+/** Pack `value`, whose nesting is only bounded by its size: an explicit stack. */
 function packValue(packer, value) {
+  // Values to write, the next one last. Keys are written with their map, so a
+  // `Key` stands for one that is still to come.
+  const stack = [value];
+  while (stack.length > 0) {
+    const next = stack.pop();
+    if (next instanceof Key) packer.str(next.name);
+    else packOne(packer, next, stack);
+  }
+}
+
+class Key {
+  constructor(name) {
+    this.name = name;
+  }
+}
+
+/** Write a scalar, or a container's header with its entries left on `stack`. */
+function packOne(packer, value, stack) {
   if (value === null || value === undefined) return packer.nil();
   if (typeof value === "boolean") return packer.boolean(value);
   if (typeof value === "number") {
@@ -174,16 +193,13 @@ function packValue(packer, value) {
   }
   if (Array.isArray(value)) {
     packer.arrayHeader(value.length);
-    for (const element of value) packValue(packer, element);
+    for (let i = value.length - 1; i >= 0; i -= 1) stack.push(value[i]);
     return undefined;
   }
   if (typeof value === "object") {
     const entries = Object.entries(value).filter(([, v]) => v !== undefined);
     packer.mapHeader(entries.length);
-    for (const [key, element] of entries) {
-      packer.str(key);
-      packValue(packer, element);
-    }
+    for (const [key, element] of entries.reverse()) stack.push(element, new Key(key));
     return undefined;
   }
   return fail(`unsupported value in frame: ${typeof value}`);
@@ -237,19 +253,11 @@ class Unpacker {
   }
 
   array(len) {
-    const out = [];
-    for (let i = 0; i < len; i += 1) out.push(unpackValue(this));
-    return out;
+    return new Open([], len);
   }
 
   map(len) {
-    const out = {};
-    for (let i = 0; i < len; i += 1) {
-      const key = unpackValue(this);
-      if (typeof key !== "string") fail("named-field maps require string keys");
-      out[key] = unpackValue(this);
-    }
-    return out;
+    return new Open({}, len);
   }
 
   get eof() {
@@ -257,7 +265,52 @@ class Unpacker {
   }
 }
 
+/** A container being read, with `left` entries to come. */
+class Open {
+  constructor(out, left) {
+    this.out = out;
+    this.left = left;
+    this.isArray = Array.isArray(out);
+    this.key = null;
+  }
+
+  add(value) {
+    if (this.isArray) {
+      this.out.push(value);
+    } else if (this.key === null) {
+      if (typeof value !== "string") fail("named-field maps require string keys");
+      this.key = value;
+      return;
+    } else {
+      this.out[this.key] = value;
+      this.key = null;
+    }
+    this.left -= 1;
+  }
+}
+
+/** Read a value. The peer decides how deeply it nests: an explicit stack. */
 function unpackValue(unpacker) {
+  const path = [];
+  for (;;) {
+    let value = unpackOne(unpacker);
+    if (value instanceof Open) {
+      path.push(value);
+    } else if (path.length === 0) {
+      return value;
+    } else {
+      path[path.length - 1].add(value);
+    }
+    while (path[path.length - 1].left === 0) {
+      value = path.pop().out;
+      if (path.length === 0) return value;
+      path[path.length - 1].add(value);
+    }
+  }
+}
+
+/** Read a scalar, or a container's header as an `Open`. */
+function unpackOne(unpacker) {
   const tag = unpacker.byte();
   if (tag <= 0x7f) return tag; // positive fixint
   if (tag >= 0xe0) return tag - 0x100; // negative fixint

@@ -32,6 +32,8 @@
 // Mirrors `lazily-rs/src/effect_cas_core.rs`; spec: lazily-spec
 // docs/durable-sinks.md § Generic effect compare-and-swap.
 
+import { structuralWalk } from "./structural-walk.js";
+
 export const EffectCasUpsertKind = Object.freeze({
   Accepted: "accepted",
   Unchanged: "unchanged",
@@ -108,21 +110,18 @@ export class EffectCasHydrateFailure extends Error {
  * the default stand-in for Rust's derived `PartialEq`.
  */
 export function structuralEqual(a, b) {
+  return structuralWalk(a, b, sameLevel);
+}
+
+function sameLevel(a, b, pending) {
   if (Object.is(a, b)) return true;
   if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return false;
   if (Array.isArray(a) !== Array.isArray(b)) return false;
-  if (Array.isArray(a)) {
-    if (a.length !== b.length) return false;
-    for (let i = 0; i < a.length; i++) if (!structuralEqual(a[i], b[i])) return false;
-    return true;
-  }
-  const ka = Object.keys(a);
-  const kb = Object.keys(b);
-  if (ka.length !== kb.length) return false;
+  const ka = Array.isArray(a) ? a.keys() : Object.keys(a);
+  if (Array.isArray(a) ? a.length !== b.length : ka.length !== Object.keys(b).length) return false;
   for (const key of ka) {
-    if (!Object.prototype.hasOwnProperty.call(b, key) || !structuralEqual(a[key], b[key])) {
-      return false;
-    }
+    if (!Array.isArray(a) && !Object.prototype.hasOwnProperty.call(b, key)) return false;
+    pending.push(a[key], b[key]);
   }
   return true;
 }

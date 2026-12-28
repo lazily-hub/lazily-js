@@ -20,10 +20,15 @@
 // caller with both graphs in play — narrows read-after-dispose with a single
 // `instanceof`, which a per-module copy of the class would silently break.
 import { DisposedNodeError } from "./reactive.js";
+import { structuralWalk } from "./structural-walk.js";
 
 export { DisposedNodeError };
 
 function defaultEqual(a, b) {
+  return a === b || structuralWalk(a, b, sameLevel);
+}
+
+function sameLevel(a, b, pending) {
   if (a === b) {
     return true;
   }
@@ -31,40 +36,28 @@ function defaultEqual(a, b) {
     return false;
   }
   if (a instanceof Uint8Array && b instanceof Uint8Array) {
-    if (a.length !== b.length) {
-      return false;
-    }
-    for (let i = 0; i < a.length; i++) {
-      if (a[i] !== b[i]) {
-        return false;
-      }
-    }
-    return true;
+    return a.length === b.length && a.every((byte, i) => byte === b[i]);
   }
   // #lzjsshalloweq: fast path for plain arrays — Array.isArray + length check
   // before Object.keys, index loop, no closure allocation.
   if (Array.isArray(a) && Array.isArray(b)) {
-    const n = a.length;
-    if (n !== b.length) {
+    if (a.length !== b.length) {
       return false;
     }
-    for (let i = 0; i < n; i++) {
-      if (!defaultEqual(a[i], b[i])) {
-        return false;
-      }
+    for (let i = 0; i < a.length; i++) {
+      pending.push(a[i], b[i]);
     }
     return true;
   }
   const aKeys = Object.keys(a);
-  const bKeys = Object.keys(b);
-  if (aKeys.length !== bKeys.length) {
+  if (aKeys.length !== Object.keys(b).length) {
     return false;
   }
-  for (let i = 0; i < aKeys.length; i++) {
-    const k = aKeys[i];
-    if (!Object.prototype.hasOwnProperty.call(b, k) || !defaultEqual(a[k], b[k])) {
+  for (const k of aKeys) {
+    if (!Object.prototype.hasOwnProperty.call(b, k)) {
       return false;
     }
+    pending.push(a[k], b[k]);
   }
   return true;
 }

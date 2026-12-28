@@ -5,6 +5,19 @@ export { decodeMsgpackValue, encodeMsgpackValue };
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
+function typeTagOf(value) {
+  if (value !== null && typeof value === "object") {
+    throw new TypeError("typeTag must be a string");
+  }
+  return String(value);
+}
+
+// `value` for an error message. A peer decides how deeply an array nests, and
+// converting one to a string recurses.
+function shown(value) {
+  return typeof value === "object" ? typeof value : value;
+}
+
 function assertObject(value, name) {
   if (value === null || typeof value !== "object" || Array.isArray(value)) {
     throw new TypeError(`${name} must be an object`);
@@ -85,8 +98,6 @@ export const BlobBackendKind = Object.freeze({
   InProcess: "in_process",
 });
 
-const BLOB_BACKEND_KINDS = new Set(Object.values(BlobBackendKind));
-
 export class ShmBlobRef {
   constructor({ offset, len, generation, epoch, checksum, backend }) {
     this.offset = assertInteger(offset, "offset");
@@ -97,8 +108,8 @@ export class ShmBlobRef {
     // Optional pluggable-backend discriminator. Defaults to `shm` so every
     // pre-transport descriptor keeps meaning "POSIX shared memory".
     const kind = backend ?? BlobBackendKind.Shm;
-    if (!BLOB_BACKEND_KINDS.has(kind)) {
-      throw new TypeError(`unknown blob backend: ${kind}`);
+    if (!Object.values(BlobBackendKind).includes(kind)) {
+      throw new TypeError(`unknown blob backend: ${shown(kind)}`);
     }
     this.backend = kind;
     Object.freeze(this);
@@ -107,54 +118,33 @@ export class ShmBlobRef {
   // Return a copy of this descriptor tagged for `backend`. Backends stamp their
   // own kind onto an arena-minted descriptor via this helper.
   withBackend(backend) {
-    return new ShmBlobRef({
-      offset: this.offset,
-      len: this.len,
-      generation: this.generation,
-      epoch: this.epoch,
-      checksum: this.checksum,
-      backend,
-    });
+    return new ShmBlobRef({ ...this, backend });
   }
 
   toWire() {
-    const wire = {
-      offset: this.offset,
-      len: this.len,
-      generation: this.generation,
-      epoch: this.epoch,
-      checksum: this.checksum,
-    };
+    const { backend, ...wire } = this;
     // Omit the default `shm` so the descriptor stays byte-compatible with the
     // pre-`#lzzcpy` wire form (the `backend`-absent conformance fixture).
-    if (this.backend !== BlobBackendKind.Shm) {
-      wire.backend = this.backend;
+    if (backend !== BlobBackendKind.Shm) {
+      wire.backend = backend;
     }
     return wire;
   }
 
   static fromWire(value) {
-    const object = assertObject(value, "ShmBlobRef");
-    return new ShmBlobRef({
-      offset: object.offset,
-      len: object.len,
-      generation: object.generation,
-      epoch: object.epoch,
-      checksum: object.checksum,
-      // INTENTIONALLY LENIENT — but only about ABSENCE, not about vocabulary.
-      // `backend` was added by the pluggable-backend work; every descriptor
-      // minted before it (and every conformance fixture pinning the older wire
-      // form) carries no `backend` key at all, and `toWire` still OMITS the key
-      // for `shm` so the two forms stay byte-identical. An absent key therefore
-      // has exactly one meaning — POSIX shared memory — and decoding it as
-      // anything else, or refusing it, would break every older peer.
-      //
-      // An unknown backend STRING is a different question and is NOT accepted:
-      // the constructor throws on it. A descriptor names memory this process has
-      // to map, so guessing a mapper for a name we do not implement would hand
-      // back the wrong bytes rather than an error.
-      backend: object.backend ?? BlobBackendKind.Shm,
-    });
+    // INTENTIONALLY LENIENT — but only about ABSENCE, not about vocabulary.
+    // `backend` (defaulted by the constructor) was added by the
+    // pluggable-backend work; every descriptor minted before it (and every conformance fixture pinning the older wire
+    // form) carries no `backend` key at all, and `toWire` still OMITS the key
+    // for `shm` so the two forms stay byte-identical. An absent key therefore
+    // has exactly one meaning — POSIX shared memory — and decoding it as
+    // anything else, or refusing it, would break every older peer.
+    //
+    // An unknown backend STRING is a different question and is NOT accepted:
+    // the constructor throws on it. A descriptor names memory this process has
+    // to map, so guessing a mapper for a name we do not implement would hand
+    // back the wrong bytes rather than an error.
+    return new ShmBlobRef(assertObject(value, "ShmBlobRef"));
   }
 }
 
@@ -272,7 +262,7 @@ export const IpcValue = Object.freeze({
 export class NodeSnapshot {
   constructor(node, typeTag, state, key = null) {
     this.node = assertInteger(node, "node");
-    this.typeTag = String(typeTag);
+    this.typeTag = typeTagOf(typeTag);
     this.state = state;
     this.key = normalizeNodeKey(key);
     Object.freeze(this);
@@ -368,8 +358,8 @@ export class Snapshot {
     const object = assertObject(value, "Snapshot");
     return new Snapshot({
       epoch: object.epoch,
-      nodes: (object.nodes ?? []).map((node) => NodeSnapshot.fromWire(node)),
-      edges: (object.edges ?? []).map((edge) => EdgeSnapshot.fromWire(edge)),
+      nodes: (object.nodes ?? []).map(NodeSnapshot.fromWire),
+      edges: (object.edges ?? []).map(EdgeSnapshot.fromWire),
       roots: object.roots ?? [],
     });
   }
@@ -435,7 +425,7 @@ export class DeltaOpNodeAdd extends DeltaOpBase {
   constructor(node, typeTag, state, key = null) {
     super();
     this.node = assertInteger(node, "node");
-    this.typeTag = String(typeTag);
+    this.typeTag = typeTagOf(typeTag);
     this.state = state;
     this.key = normalizeNodeKey(key);
     Object.freeze(this);
@@ -858,7 +848,7 @@ function normalizeReceiptOutcome(outcome) {
   if (Object.values(ReceiptOutcome).includes(outcome)) {
     return outcome;
   }
-  throw new TypeError(`unknown receipt outcome: ${outcome}`);
+  throw new TypeError(`unknown receipt outcome: ${shown(outcome)}`);
 }
 
 export class CausalReceipt {
@@ -2049,7 +2039,7 @@ function normalizeDedupePolicy(value) {
   if (Object.values(DedupePolicy).includes(value)) {
     return value;
   }
-  throw new TypeError(`unknown dedupe policy: ${value}`);
+  throw new TypeError(`unknown dedupe policy: ${shown(value)}`);
 }
 
 export class CommandPolicy {
@@ -2204,7 +2194,7 @@ function normalizeCommandEventKind(value) {
   if (Object.values(CommandEventKind).includes(value)) {
     return value;
   }
-  throw new TypeError(`unknown command event kind: ${value}`);
+  throw new TypeError(`unknown command event kind: ${shown(value)}`);
 }
 
 export class CommandEvent {
@@ -2284,7 +2274,7 @@ function normalizeCommandStatus(value) {
   if (Object.values(CommandStatus).includes(value)) {
     return value;
   }
-  throw new TypeError(`unknown command status: ${value}`);
+  throw new TypeError(`unknown command status: ${shown(value)}`);
 }
 
 export class CommandProjectionEntry {

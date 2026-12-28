@@ -206,7 +206,9 @@ export const ClientMessage = Object.freeze({
         assertKeys(object, ["type"], "ClientLeave");
         return new ClientLeave();
       default:
-        throw new TypeError(`unknown ClientMessage type: ${object.type}`);
+        throw new TypeError(
+          `unknown ClientMessage type: ${typeof object.type === "object" ? "object" : object.type}`,
+        );
     }
   },
 });
@@ -373,7 +375,9 @@ export const ServerMessage = Object.freeze({
         assertKeys(object, ["type", "code", "message"], "ServerError");
         return new ServerErrorMessage(object.code, object.message);
       default:
-        throw new TypeError(`unknown ServerMessage type: ${object.type}`);
+        throw new TypeError(
+          `unknown ServerMessage type: ${typeof object.type === "object" ? "object" : object.type}`,
+        );
     }
   },
 });
