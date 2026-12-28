@@ -302,7 +302,8 @@ export class TeardownScope {
   /** Cancel this scope's teardown. The nodes are untouched — same values, same
    * edges, still individually disposable. */
   disarm(): void;
-  /** Dispose every node this scope owns, in reverse creation order. Idempotent. */
+  /** Dispose every node this scope owns, in reverse creation order. Idempotent.
+   * When cleanups throw, the first error is thrown after all nodes are gone. */
   end(): void;
   [Symbol.dispose](): void;
 }

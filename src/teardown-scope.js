@@ -158,6 +158,9 @@ export class TeardownScope {
 
   /**
    * Dispose every node this scope owns, in reverse creation order. Idempotent.
+   *
+   * An error, such as one from an effect cleanup, does not stop the teardown. It
+   * is thrown when all nodes are gone; of several errors, the first.
    */
   end() {
     if (this.#ended) {
@@ -165,13 +168,21 @@ export class TeardownScope {
     }
     this.#ended = true;
     const owned = this.#owned;
+    let first;
     // Reverse: dependents before what they read. See the class comment — graph
     // state does not depend on this order, but effect cleanups are side effects
     // and their order is observable.
     for (let i = owned.length - 1; i >= 0; i--) {
-      this.#ctx.disposeNode(owned[i]);
+      try {
+        this.#ctx.disposeNode(owned[i]);
+      } catch (error) {
+        first ??= { error };
+      }
     }
     owned.length = 0;
+    if (first) {
+      throw first.error;
+    }
   }
 
   /** TC39 explicit resource management: `using scope = ctx.scope()`. */

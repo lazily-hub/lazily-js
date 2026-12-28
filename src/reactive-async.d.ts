@@ -161,7 +161,8 @@ export class AsyncTeardownScope {
   effectAsync(run: AsyncEffectRun): AsyncEffectHandle;
   /** Cancel this scope's teardown; the nodes themselves are untouched. */
   disarm(): void;
-  /** Dispose every node this scope owns, in reverse creation order. Idempotent. */
+  /** Dispose every node this scope owns, in reverse creation order. Idempotent.
+   * When cleanups throw, it rejects with the first error after all nodes are gone. */
   end(): Promise<void>;
   [Symbol.asyncDispose](): Promise<void>;
 }

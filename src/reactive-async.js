@@ -1075,17 +1075,27 @@ export class AsyncTeardownScope {
     this.#owned.length = 0;
   }
 
-  /** Dispose every node this scope owns, in reverse creation order. Idempotent. */
+  /** Dispose every node this scope owns, in reverse creation order. Idempotent.
+   * An error does not stop the teardown: the first one rejects the promise when
+   * all nodes are gone. */
   async end() {
     if (this.#ended) {
       return;
     }
     this.#ended = true;
     const owned = this.#owned;
+    let first;
     for (let i = owned.length - 1; i >= 0; i--) {
-      await this.#ctx.disposeNode(owned[i]);
+      try {
+        await this.#ctx.disposeNode(owned[i]);
+      } catch (error) {
+        first ??= { error };
+      }
     }
     owned.length = 0;
+    if (first) {
+      throw first.error;
+    }
   }
 
   /** TC39 explicit resource management: `await using scope = ctx.scope()`. */
