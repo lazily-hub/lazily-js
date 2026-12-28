@@ -268,31 +268,38 @@ export class TextCrdt {
   }
 
   // Tombstone GC: collect a stable deleted element only when nothing references
-  // it as a left origin. Bottom-up: pass 1 collects unreferenced leaf
-  // tombstones, removing a leaf un-references its origin, so further passes
-  // collect interior tombstones until fixpoint. `isStable` is invoked on the
-  // DELETE op id (caller-supplied causal-stability policy).
+  // it as a left origin. Bottom-up: collecting an element un-references its
+  // origin, which can become collectable in turn, so a worklist follows a chain
+  // of tombstones to its start in one pass. `isStable` is invoked on the DELETE
+  // op id (caller-supplied causal-stability policy).
   gcWith(isStable) {
+    const references = new Map(); // key -> number of elements with that origin
+    for (const elem of this.#elems.values()) {
+      if (elem.origin) {
+        const key = elem.origin._key;
+        references.set(key, (references.get(key) ?? 0) + 1);
+      }
+    }
+    const collectable = (key, elem) =>
+      elem !== undefined && elem.deleted !== null && !references.get(key) && isStable(elem.deleted);
+    const work = [];
+    for (const [key, elem] of this.#elems) {
+      if (collectable(key, elem)) {
+        work.push(elem);
+      }
+    }
     let removed = 0;
-    while (true) {
-      const referenced = new Set();
-      for (const elem of this.#elems.values()) {
-        if (elem.origin) {
-          referenced.add(elem.origin._key);
+    while (work.length > 0) {
+      const { id, origin } = work.pop();
+      this.#elems.delete(id._key);
+      removed++;
+      if (origin) {
+        const key = origin._key;
+        references.set(key, references.get(key) - 1);
+        const elem = this.#elems.get(key);
+        if (collectable(key, elem)) {
+          work.push(elem);
         }
-      }
-      const collectable = [];
-      for (const [key, elem] of this.#elems) {
-        if (elem.deleted !== null && isStable(elem.deleted) && !referenced.has(key)) {
-          collectable.push(key);
-        }
-      }
-      if (collectable.length === 0) {
-        break;
-      }
-      for (const key of collectable) {
-        this.#elems.delete(key);
-        removed++;
       }
     }
     if (removed > 0) {
