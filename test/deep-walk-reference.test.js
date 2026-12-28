@@ -438,3 +438,10 @@ test("exact block matches", () => {
     );
   }
 });
+
+test("a MessagePack key __proto__ is a field and does not set the prototype", () => {
+  const value = JSON.parse('{"a":1,"__proto__":{"polluted":true}}');
+  const decoded = decodeMsgpackValue(encodeMsgpackValue(value));
+  assert.equal(decoded.polluted, undefined);
+  assert.equal(JSON.stringify(decoded), JSON.stringify(value));
+});

@@ -281,6 +281,12 @@ class Open {
       if (typeof value !== "string") fail("named-field maps require string keys");
       this.key = value;
       return;
+    } else if (this.key === "__proto__") {
+      // A field like any other, as in JSON.parse. Assigning it would let the
+      // peer set the prototype.
+      const field = { value, enumerable: true, configurable: true, writable: true };
+      Object.defineProperty(this.out, this.key, field);
+      this.key = null;
     } else {
       this.out[this.key] = value;
       this.key = null;
