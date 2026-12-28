@@ -928,6 +928,11 @@ export class AsyncContext {
         }
       } finally {
         node.kicking = false;
+        // A cleanup that throws ends the loop. A write that came during that
+        // cleanup still needs its run.
+        if (node.pending && this.#nodes[id] === node) {
+          this.#scheduleEffect(id);
+        }
       }
     });
     this.#effectRuns.add(run);

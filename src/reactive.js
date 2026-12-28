@@ -677,6 +677,13 @@ function createContext(opts = {}) {
   }
 
   function effectAny(run) {
+    const id = addEffect(run);
+    flushEffects();
+    return id;
+  }
+
+  // Insert an effect and schedule its first run, without running it.
+  function addEffect(run) {
     const id = allocId();
     // #lzjsarenanodes: forceRun starts set (force the initial run on
     // registration); the node object keeps run/cleanup + the lazy edge list.
@@ -688,7 +695,6 @@ function createContext(opts = {}) {
       cleanup: null,
     };
     scheduleEffect(id, false);
-    flushEffects();
     return id;
   }
 
@@ -783,13 +789,23 @@ function createContext(opts = {}) {
     if (kinds[id] === KIND_NONE) {
       throw new DisposedNodeError(id);
     }
-    if (trackId !== 0) {
-      registerDependency(id, trackId);
+    const node = nodes[id];
+    if (kinds[id] === KIND_CELL || isCurrent(id)) {
+      if (trackId !== 0) {
+        registerDependency(id, trackId);
+      }
+      return node.value;
     }
-    if (kinds[id] === KIND_CELL) {
-      return nodes[id].value;
+    // The edge comes after the refresh, so that a new value does not call for
+    // another run of the reader that is about to get it. A reader of a computed
+    // that throws gets its edge too, or no later write would reach it.
+    try {
+      refreshSlot(id);
+    } finally {
+      if (trackId !== 0 && nodes[id] === node) {
+        registerDependency(id, trackId);
+      }
     }
-    refreshSlot(id);
     if ((flags[id] & F_HAS_VALUE) === 0) {
       throw new Error(`slot ${id} has no value`);
     }
@@ -842,7 +858,8 @@ function createContext(opts = {}) {
         // actually contains an Effect. A cell with no active reactor pays no
         // flush — the write side of the merge cost law
         // (relaycell-backpressure-analysis.md §4.0 / §5).
-        if (invalidateDependentsNow(id)) {
+        // Effects also wait after another one threw.
+        if (invalidateDependentsNow(id) || pendingEffects.length > 0) {
           flushEffects();
         }
       }
@@ -986,12 +1003,15 @@ function createContext(opts = {}) {
     // The puller reads the computed through the value-threaded compute view
     // handed to its run (`c._slotId` is the puller's own effect id), so the eager
     // edge is registered by construction — no ambient tracking.
-    const eff = effectAny((c) => {
+    const eff = addEffect((c) => {
       readTrackedId(id, c._slotId);
       return null;
     });
     flags[id] |= F_EAGER;
     eagerBy.set(id, eff);
+    // Last, because the computed may throw. It is eager then too, and `lazy()`
+    // finds the puller.
+    flushEffects();
   }
 
   function makeLazy(id) {
@@ -1100,8 +1120,13 @@ function createContext(opts = {}) {
     if (kinds[id] !== KIND_SLOT) {
       return false;
     }
-    // hasValue && !dirty, packed.
-    return (flags[id] & (F_HAS_VALUE | F_DIRTY)) === F_HAS_VALUE;
+    return isCurrent(id);
+  }
+
+  // Whether slot `id` has a value that needs no refresh: hasValue && !dirty &&
+  // !forceRecompute, packed.
+  function isCurrent(id) {
+    return (flags[id] & (F_HAS_VALUE | F_DIRTY | F_FORCE_RECOMPUTE)) === F_HAS_VALUE;
   }
 
   // -- Degree introspection + generic teardown (`#lzspecedgeindex`) ------
@@ -1337,9 +1362,35 @@ function createContext(opts = {}) {
         }
         id = top.node.dependencies[top.next++];
       }
-    } finally {
+    } catch (error) {
+      // None of these has a value now. The next one they get is a change, also
+      // when it equals the one from before the error.
       for (; top !== null; top = top.up) {
-        flags[top.id] &= ~F_IN_PROGRESS;
+        if (nodes[top.id] === top.node) {
+          flags[top.id] &= ~(F_IN_PROGRESS | F_HAS_VALUE);
+          rearmAfterError(top.id);
+        }
+      }
+      throw error;
+    }
+  }
+
+  // Let the next write through `id` and what it depends on.
+  //
+  // A write stops at a slot that is dirty, because the readers of that slot were
+  // told before and have not read it since. That is not so for a reader that an
+  // error stopped: it is not waiting for a run any more. So the slots it did not
+  // get to are no longer dirty, but still have to be computed.
+  function rearmAfterError(id) {
+    const stack = [id];
+    while (stack.length > 0) {
+      id = stack.pop();
+      if (kinds[id] === KIND_SLOT && (flags[id] & F_DIRTY) !== 0) {
+        flags[id] = (flags[id] & ~F_DIRTY) | F_FORCE_RECOMPUTE;
+        const deps = nodes[id].dependencies;
+        for (let i = 0; deps !== null && i < deps.length; i++) {
+          stack.push(deps[i]);
+        }
       }
     }
   }
@@ -1403,10 +1454,9 @@ function createContext(opts = {}) {
     }
     node.value = result;
     flags[id] |= F_HAS_VALUE;
-    if (hadValue) {
-      invalidateDependentsNow(id);
-    }
-    return hadValue;
+    // A first value has no dependents to tell, unless they met an error before.
+    invalidateDependentsNow(id);
+    return true;
   }
 
   // -- Internals: invalidation propagation ------------------------------
@@ -1495,10 +1545,16 @@ function createContext(opts = {}) {
         const f = flags[id];
         const isDirty = (f & F_DIRTY) !== 0;
         const isForceRecompute = (f & F_FORCE_RECOMPUTE) !== 0;
-        const shouldPropagate = !isDirty || (force && !isForceRecompute);
+        let shouldPropagate = !isDirty || (force && !isForceRecompute);
         let newFlags = f | F_DIRTY;
         if (force) {
           newFlags |= F_FORCE_RECOMPUTE;
+        }
+        if (disposalDepth > 0) {
+          // The effects behind this slot are not told, so it must not look like
+          // they were: a dirty slot would keep the next write from them.
+          shouldPropagate = !isForceRecompute;
+          newFlags = (f & ~F_DIRTY) | F_FORCE_RECOMPUTE;
         }
         flags[id] = newFlags;
         if (shouldPropagate) {
@@ -1548,40 +1604,49 @@ function createContext(opts = {}) {
     }
   }
 
+  // What an effect throws leaves the flush. The effects behind it stay pending
+  // for the next one.
   function flushEffects() {
     if (flushingEffects) {
       return;
     }
     flushingEffects = true;
     try {
-      while (true) {
+      while (pendingHead < pendingEffects.length) {
         const id = pendingEffects[pendingHead++];
-        if (id === undefined) {
-          pendingEffects = [];
-          pendingHead = 0;
-          return;
-        }
         // A slot whose effect was disposed since it was queued is left in place
-        // rather than spliced out (see `disposeEffect`). `runEffect` already
-        // drops it: a disposed id reads back as KIND_NONE, and a recycled id
-        // belongs to a fresh effect that `effectShouldRun` finds clean. No scan
-        // of the queue is needed to keep a disposed effect from running.
-        scheduledEffects.delete(id);
-        runEffect(id);
+        // rather than spliced out (see `disposeEffect`): `scheduledEffects` says
+        // whether it still has to run. No scan of the queue is needed to keep a
+        // disposed effect from running.
+        if (scheduledEffects.delete(id)) {
+          runEffect(id);
+        }
       }
     } finally {
+      pendingEffects = pendingEffects.slice(pendingHead);
+      pendingHead = 0;
       flushingEffects = false;
     }
   }
 
   function runEffect(id) {
-    if (!effectShouldRun(id)) {
-      return;
+    const node = nodes[id];
+    try {
+      if (!effectShouldRun(id)) {
+        return;
+      }
+    } catch (error) {
+      if (effectFailed(id, node)) {
+        node.dependencies.forEach(rearmAfterError);
+      }
+      throw error;
+    } finally {
+      // A dependency that changed just now has scheduled this effect again.
+      scheduledEffects.delete(id);
     }
     if (kinds[id] !== KIND_EFFECT) {
       return;
     }
-    const node = nodes[id];
     // #lzjslazyedges: clear in place (see recomputeSlotNow) to keep the field
     // monomorphic once allocated.
     const oldDeps = node.dependencies;
@@ -1599,7 +1664,16 @@ function createContext(opts = {}) {
       }
     }
     if (cleanup) {
-      cleanup();
+      try {
+        cleanup();
+      } catch (error) {
+        // The effect reads nothing now, so no write would reach it. It keeps its
+        // place in the queue instead.
+        if (effectFailed(id, node)) {
+          scheduleEffect(id, true);
+        }
+        throw error;
+      }
     }
     // Effects track through the same fortified compute view as slots
     // (#lzcellkernel): the view is the sole tracking surface and no ambient frame
@@ -1608,6 +1682,9 @@ function createContext(opts = {}) {
     let nextCleanup;
     try {
       nextCleanup = node.run(view);
+    } catch (error) {
+      effectFailed(id, node);
+      throw error;
     } finally {
       view._live = false;
     }
@@ -1616,6 +1693,16 @@ function createContext(opts = {}) {
     } else if (typeof nextCleanup === "function") {
       nextCleanup();
     }
+  }
+
+  // An effect that did not finish its run: the next write that reaches it runs
+  // it, even when that write changes no value. False when it is disposed.
+  function effectFailed(id, node) {
+    if (nodes[id] !== node) {
+      return false;
+    }
+    flags[id] |= F_FORCE_RUN;
+    return true;
   }
 
   function effectShouldRun(id) {

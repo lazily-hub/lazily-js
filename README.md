@@ -200,6 +200,11 @@ Invalidation is pull-based and glitch-free; every computed uses an equality
 guard to suppress downstream work when a recompute produces the same value.
 `batch` coalesces invalidations and effect reruns.
 
+What an effect throws leaves the call that ran it: `set`, `batch` or `effect`.
+The effects that were still waiting run with the next write, and the one that
+threw runs again when something it reads changes. An effect also stays
+subscribed when a computed it reads throws, or when its cleanup throws.
+
 ```js
 import { createContext } from "@lazily-hub/lazily-js/reactive";
 
@@ -834,9 +839,9 @@ npm run test:size        # gate: fails CI if any entry exceeds its budget
 
 | Import | Size | Budget |
 |---|---:|---:|
-| reactive: Context | 3.63 KB ✓ | 3.65 KB |
-| reactive: Context + handles + defaultEqual | 3.63 KB ✓ | 3.65 KB |
-| state-machine: StateMachine | 274 B ✓ | 280 B |
+| reactive: Context | 3.82 KB ✓ | 3.85 KB |
+| reactive: Context + handles + defaultEqual | 3.83 KB ✓ | 3.85 KB |
+| state-machine: StateMachine | 277 B ✓ | 280 B |
 | sem-tree: SemTree | 490 B ✓ | 512 B |
 | stable-id: contentHash | 152 B ✓ | 152 B |
 | collections: SourceMap + SourceTree + reconcileCollections | 1.64 KB ✓ | 1.65 KB |
